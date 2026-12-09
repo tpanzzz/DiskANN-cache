@@ -9,8 +9,8 @@
 mod hyperclock;
 
 use std::{
-    collections::BTreeMap,
-    fs::{self, File},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     time::{Duration, Instant},
@@ -139,7 +139,7 @@ impl Layout {
         Ok(vector)
     }
 
-    fn neighbors(&self, record: &[u8]) -> ANNResult<Vec<u32>> {
+    fn neighbors(&self, record: &[u8], count: u32) -> ANNResult<Vec<u32>> {
         let mut bytes = &record[self.vector_bytes..];
         let degree = bytes.read_u32::<LittleEndian>()? as usize;
         if degree > self.degree {
@@ -147,7 +147,7 @@ impl Layout {
         }
         let mut ids = vec![0; degree];
         bytes.read_u32_into::<LittleEndian>(&mut ids)?;
-        if ids.iter().any(|&id| id >= self.count) {
+        if ids.iter().any(|&id| id >= count) {
             return Err(invalid("invalid neighbor ID in input graph"));
         }
         Ok(ids)
@@ -354,7 +354,7 @@ pub fn batch_insert_f32_l2(
     }
     let mut reverse = BTreeMap::<u32, Vec<u32>>::new();
     let mut outgoing = Vec::with_capacity(vectors.nrows());
-    for (row, mut ids) in candidates.into_iter().enumerate() {
+    for (row, ids) in candidates.iter_mut().enumerate() {
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() || ids.iter().any(|&id| id >= layout.count) {
@@ -363,7 +363,8 @@ pub fn batch_insert_f32_l2(
             ));
         }
         let ranked = ids
-            .into_iter()
+            .iter()
+            .copied()
             .map(|id| Ok((id, layout.vector(&mut source, id)?)))
             .collect::<ANNResult<Vec<_>>>()?;
         let neighbors = prune(vectors.row(row), ranked, layout.degree, config.alpha);
@@ -389,6 +390,7 @@ pub fn batch_insert_f32_l2(
         vectors,
         &reverse,
         &outgoing,
+        &candidates,
         config.alpha,
     )?;
     extend_pq(
@@ -423,9 +425,15 @@ fn patch(
     vectors: MatrixView<'_, f32>,
     reverse: &BTreeMap<u32, Vec<u32>>,
     outgoing: &[Vec<u32>],
+    search_candidates: &[Vec<u32>],
     alpha: f32,
 ) -> ANNResult<(u64, usize)> {
-    let mut out = BufWriter::new(File::create(destination)?);
+    let output = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let mut out = BufWriter::new(output);
     let mut block = vec![0; layout.block];
     let mut input = BufReader::new(sequential);
     input.read_exact(&mut block)?;
@@ -441,7 +449,7 @@ fn patch(
     block[8..8 + header.len()].copy_from_slice(&header);
     out.write_all(&block)?;
 
-    let mut patched = 0;
+    let mut patched = BTreeSet::new();
     let mut attached = vec![false; vectors.nrows()];
     for first in (0..count).step_by(layout.per_block) {
         block.fill(0);
@@ -461,7 +469,7 @@ fn patch(
                 layout.set_neighbors(record, &outgoing[row])?;
                 changed = true;
             } else if let Some(proposals) = reverse.get(&id) {
-                let mut ids = layout.neighbors(record)?;
+                let mut ids = layout.neighbors(record, layout.count)?;
                 ids.extend(proposals.iter().copied());
                 ids.sort_unstable();
                 ids.dedup();
@@ -490,12 +498,88 @@ fn patch(
                 changed = true;
             }
         }
-        patched += u64::from(changed);
+        if changed {
+            patched.insert(layout.position(first).0);
+        }
         out.write_all(&block)?;
     }
     out.flush()?;
+    for (row, has_backlink) in attached.iter().enumerate() {
+        if !has_backlink {
+            attach_isolated_node(
+                layout,
+                out.get_mut(),
+                count,
+                layout.count + row as u32,
+                &outgoing[row],
+                &search_candidates[row],
+                &mut patched,
+            )?;
+        }
+    }
     out.get_ref().sync_all()?;
-    Ok((patched, attached.into_iter().filter(|&found| found).count()))
+    Ok((patched.len() as u64, outgoing.len()))
+}
+
+fn attach_isolated_node(
+    layout: &Layout,
+    file: &mut File,
+    count: u32,
+    id: u32,
+    outgoing: &[u32],
+    candidates: &[u32],
+    patched: &mut BTreeSet<u64>,
+) -> ANNResult<()> {
+    let mut block = vec![0; layout.block];
+    // Prefer a spare slot at a node the insertion search actually visited.
+    for &parent in outgoing.iter().chain(candidates) {
+        let (sector, offset) = layout.position(parent);
+        file.seek(SeekFrom::Start(sector * layout.block as u64))?;
+        file.read_exact(&mut block)?;
+        let record = &mut block[offset..offset + layout.node];
+        let mut neighbors = layout.neighbors(record, count)?;
+        if neighbors.len() < layout.degree {
+            neighbors.push(id);
+            layout.set_neighbors(record, &neighbors)?;
+            file.seek(SeekFrom::Start(sector * layout.block as u64))?;
+            file.write_all(&block)?;
+            patched.insert(sector);
+            return Ok(());
+        }
+    }
+
+    // Subdivide an entry-point edge when all visited nodes are full. The displaced
+    // target remains reachable along entry -> new -> target, with bounded degree.
+    let entry = layout.header.metadata().medoid as u32;
+    let (sector, offset) = layout.position(entry);
+    file.seek(SeekFrom::Start(sector * layout.block as u64))?;
+    file.read_exact(&mut block)?;
+    let record = &mut block[offset..offset + layout.node];
+    let mut neighbors = layout.neighbors(record, count)?;
+    let displaced = *neighbors
+        .first()
+        .ok_or_else(|| invalid("empty entry-point adjacency"))?;
+    neighbors[0] = id;
+    layout.set_neighbors(record, &neighbors)?;
+    file.seek(SeekFrom::Start(sector * layout.block as u64))?;
+    file.write_all(&block)?;
+    patched.insert(sector);
+
+    let (sector, offset) = layout.position(id);
+    file.seek(SeekFrom::Start(sector * layout.block as u64))?;
+    file.read_exact(&mut block)?;
+    let record = &mut block[offset..offset + layout.node];
+    let mut neighbors = layout.neighbors(record, count)?;
+    if !neighbors.contains(&displaced) {
+        if neighbors.len() == layout.degree {
+            neighbors.pop();
+        }
+        neighbors.push(displaced);
+        layout.set_neighbors(record, &neighbors)?;
+        file.seek(SeekFrom::Start(sector * layout.block as u64))?;
+        file.write_all(&block)?;
+    }
+    Ok(())
 }
 
 fn extend_pq(
