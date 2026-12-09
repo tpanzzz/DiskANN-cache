@@ -28,6 +28,7 @@ diskann-quantization = { workspace = true, features = ["rayon"] }
 anyhow.workspace = true
 bincode.workspace = true
 bytemuck.workspace = true
+tempfile.workspace = true
 byteorder.workspace = true
 cfg-if.workspace = true
 futures-util = { workspace = true, default-features = false }
@@ -51,7 +52,6 @@ libc = "0.2.148"
 
 [dev-dependencies]
 rstest.workspace = true
-tempfile.workspace = true
 vfs.workspace = true
 diskann-providers = { workspace = true, default-features = false, features = [
     "testing",
@@ -65,6 +65,7 @@ approx.workspace = true
 proptest.workspace = true
 
 [features]
+hyperclock = ["dep:cc"]
 default = []
 perf_test = ["dep:opentelemetry"]
 virtual_storage = ["diskann-providers/virtual_storage"]
@@ -84,3 +85,6 @@ harness = false
 # Some 'cfg's in the source tree will be flagged by `cargo clippy -j 2 --workspace --no-deps --all-targets -- -D warnings`
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+
+[build-dependencies]
+cc = { version = "1", optional = true }

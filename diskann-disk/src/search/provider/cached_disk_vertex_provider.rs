@@ -146,11 +146,19 @@ fn flush_node_access_counts() -> std::io::Result<()> {
     writer.flush()
 }
 
+/// Concurrent record cache used by a shared disk vertex provider.
+pub trait RecordCache<Data: GraphDataType<VectorIdType = u32>>: Send + Sync {
+    fn occupancy(&self) -> usize;
+    fn lookup(&self, id: u32) -> ANNResult<Option<Arc<CachedNode<Data>>>>;
+    fn admit(&self, id: u32, node: CachedNode<Data>) -> ANNResult<()>;
+}
+
 pub enum SharedNodeCache<Data>
 where
     Data: GraphDataType<VectorIdType = u32>,
 {
     Static(Arc<Cache<Data>>),
+    Custom(Arc<dyn RecordCache<Data>>),
     Dynamic(Arc<Mutex<DynamicNodeCache<Data>>>),
     ShardedDynamic(Arc<ShardedDynamicNodeCache<Data>>),
     StaticAndShardedDynamic {
@@ -167,6 +175,7 @@ where
     fn clone(&self) -> Self {
         match self {
             Self::Static(cache) => Self::Static(cache.clone()),
+            Self::Custom(cache) => Self::Custom(cache.clone()),
             Self::Dynamic(cache) => Self::Dynamic(cache.clone()),
             Self::ShardedDynamic(cache) => Self::ShardedDynamic(cache.clone()),
             Self::StaticAndShardedDynamic {
@@ -218,6 +227,7 @@ where
     pub fn len(&self) -> usize {
         match self {
             Self::Static(cache) => cache.len(),
+            Self::Custom(cache) => cache.occupancy(),
             Self::Dynamic(cache) => match cache.lock() {
                 Ok(cache) => cache.len(),
                 Err(_) => 0,
@@ -238,7 +248,7 @@ where
     fn get_static_vector(&self, vertex_id: &Data::VectorIdType) -> Option<&[Data::VectorDataType]> {
         match self {
             Self::Static(cache) => cache.get_vector(vertex_id),
-            Self::Dynamic(_) => None,
+            Self::Dynamic(_) | Self::Custom(_) => None,
             Self::ShardedDynamic(_) => None,
             Self::StaticAndShardedDynamic { static_cache, .. } => {
                 static_cache.get_vector(vertex_id)
@@ -253,7 +263,7 @@ where
     ) -> Option<&AdjacencyList<Data::VectorIdType>> {
         match self {
             Self::Static(cache) => cache.get_adjacency_list(vertex_id),
-            Self::Dynamic(_) => None,
+            Self::Dynamic(_) | Self::Custom(_) => None,
             Self::ShardedDynamic(_) => None,
             Self::StaticAndShardedDynamic { static_cache, .. } => {
                 static_cache.get_adjacency_list(vertex_id)
@@ -268,7 +278,7 @@ where
     ) -> Option<&Data::AssociatedDataType> {
         match self {
             Self::Static(cache) => cache.get_associated_data(vertex_id),
-            Self::Dynamic(_) => None,
+            Self::Dynamic(_) | Self::Custom(_) => None,
             Self::ShardedDynamic(_) => None,
             Self::StaticAndShardedDynamic { static_cache, .. } => {
                 static_cache.get_associated_data(vertex_id)
@@ -280,7 +290,7 @@ where
     fn contains_static(&self, vertex_id: &Data::VectorIdType) -> bool {
         match self {
             Self::Static(cache) => cache.contains(vertex_id),
-            Self::Dynamic(_) => false,
+            Self::Dynamic(_) | Self::Custom(_) => false,
             Self::ShardedDynamic(_) => false,
             Self::StaticAndShardedDynamic { static_cache, .. } => static_cache.contains(vertex_id),
             Self::QueryAffinity(_) => false,
@@ -294,6 +304,7 @@ where
     ) -> ANNResult<Option<Arc<CachedNode<Data>>>> {
         match self {
             Self::Static(_) => Ok(None),
+            Self::Custom(cache) => cache.lookup(*vertex_id),
             Self::Dynamic(cache) => {
                 let mut cache = cache.lock().map_err(|_| {
                     ANNError::log_index_error("Dynamic node cache lock is poisoned")
@@ -322,6 +333,7 @@ where
     ) -> ANNResult<()> {
         match self {
             Self::Static(_) => Ok(()),
+            Self::Custom(cache) => cache.admit(*vertex_id, node),
             Self::Dynamic(cache) => {
                 let mut cache = cache.lock().map_err(|_| {
                     ANNError::log_index_error("Dynamic node cache lock is poisoned")

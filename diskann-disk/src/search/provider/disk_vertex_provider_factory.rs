@@ -102,7 +102,10 @@ where
                 header,
                 max_batch_size,
                 sector_reader,
-                SharedNodeCache::empty()?,
+                match &self.cache {
+                    Some(cache) => cache.clone(),
+                    None => SharedNodeCache::empty()?,
+                },
             ),
         }
     }

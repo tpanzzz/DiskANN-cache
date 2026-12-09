@@ -760,6 +760,7 @@ dependencies = [
  "bincode",
  "bytemuck",
  "byteorder",
+ "cc",
  "cfg-if",
  "criterion",
  "diskann",

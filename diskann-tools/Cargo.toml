@@ -45,6 +45,7 @@ diskann-providers = { workspace = true, default-features = false, features = [
 diskann-utils = { workspace = true, features = ["testing"] }
 
 [features]
+hyperclock = ["diskann-disk/hyperclock"]
 default = []
 # When a feature is enabled in tools, enable it in dependencies
 perf_test = ["diskann-providers/perf_test", "diskann-disk/perf_test"]
