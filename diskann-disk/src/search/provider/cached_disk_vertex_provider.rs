@@ -475,14 +475,12 @@ where
         idx = self.nodes_to_fetch_local_idx_to_filtered_idx[&idx];
         self.vector_provider.process_loaded_node(vertex_id, idx)?;
 
+        // Preserve disk neighbor order so a cache hit expands the same beam.
+        let mut adjacency_list = AdjacencyList::new();
+        adjacency_list.overwrite_trusted(self.vector_provider.get_adjacency_list(vertex_id)?);
         let node = CachedNode {
             vector: self.vector_provider.get_vector(vertex_id)?.to_vec(),
-            adjacency_list: AdjacencyList::from_iter_untrusted(
-                self.vector_provider
-                    .get_adjacency_list(vertex_id)?
-                    .iter()
-                    .copied(),
-            ),
+            adjacency_list,
             associated_data: *self.vector_provider.get_associated_data(vertex_id)?,
         };
         self.cache
