@@ -21,6 +21,7 @@ use diskann::{ANNError, ANNResult};
 use diskann_providers::storage::{
     get_compressed_pq_file, get_disk_index_file, get_pq_pivot_file, FileStorageProvider, PQStorage,
 };
+use diskann_providers::utils::{ParallelIteratorInPool, RayonThreadPoolRef};
 use diskann_utils::views::MatrixView;
 use diskann_vector::{
     distance::{Metric, SquaredL2},
@@ -312,35 +313,33 @@ pub fn batch_insert_f32_l2(
 
     let start = Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = pool.install(|| {
-        (0..config.threads)
-            .into_par_iter()
-            .map(|_| {
-                let mut local = Vec::new();
-                loop {
-                    let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&row) = order.get(slot) else { break };
-                    let mut result = searcher.search(
-                        vectors.row(row),
-                        config.search_list.min(layout.count),
-                        config.search_list,
-                        Some(config.beam_width),
-                        None,
-                        false,
-                    )?;
-                    result.results.truncate(result.stats.result_count as usize);
-                    let stats = result.stats.query_statistics;
-                    let ids = result
-                        .results
-                        .into_iter()
-                        .map(|item| item.vertex_id)
-                        .collect::<Vec<_>>();
-                    local.push((row, ids, stats));
-                }
-                Ok(local)
-            })
-            .collect::<ANNResult<Vec<_>>>()
-    })?;
+    let results = (0..config.threads)
+        .into_par_iter()
+        .map(|_| {
+            let mut local = Vec::new();
+            loop {
+                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&row) = order.get(slot) else { break };
+                let mut result = searcher.search(
+                    vectors.row(row),
+                    config.search_list.min(layout.count),
+                    config.search_list,
+                    Some(config.beam_width),
+                    None,
+                    false,
+                )?;
+                result.results.truncate(result.stats.result_count as usize);
+                let stats = result.stats.query_statistics;
+                let ids = result
+                    .results
+                    .into_iter()
+                    .map(|item| item.vertex_id)
+                    .collect::<Vec<_>>();
+                local.push((row, ids, stats));
+            }
+            Ok(local)
+        })
+        .collect_in_pool::<ANNResult<Vec<_>>>(RayonThreadPoolRef::new(&pool))?;
     let search_time = start.elapsed();
     drop(searcher);
 
