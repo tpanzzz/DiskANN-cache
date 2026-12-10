@@ -37,6 +37,7 @@ pub mod ext;
 pub use search::{KnnSearchError, RangeSearchError, Search};
 
 mod internal;
+pub use internal::prune::prune_candidates;
 
 pub mod strategy;
 

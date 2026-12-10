@@ -34,8 +34,9 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 100)]
     search_list: u32,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 1)]
     beam_width: usize,
+    /// Occlusion ratio in Euclidean distance units.
     #[arg(long, default_value_t = 1.2)]
     alpha: f32,
     #[arg(long, value_enum, default_value = "none")]
@@ -83,6 +84,12 @@ fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::json!({
+            "pq_encode_seconds": stats.pq_encode_time.as_secs_f64(),
+            "insert_prune_seconds": stats.insert_prune_time.as_secs_f64(),
+            "patch_prune_seconds": stats.patch_prune_time.as_secs_f64(),
+            "write_seconds": stats.write_time.as_secs_f64(),
+            "repair_seconds": stats.repair_time.as_secs_f64(),
+            "repaired_nodes": stats.repaired_nodes,
             "search_seconds": stats.search_time.as_secs_f64(),
             "patch_seconds": stats.patch_time.as_secs_f64(),
             "record_requests": stats.record_requests,

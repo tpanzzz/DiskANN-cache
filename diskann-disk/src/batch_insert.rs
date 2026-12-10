@@ -13,26 +13,36 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use diskann::{ANNError, ANNResult};
+use diskann::{
+    graph::{config, prune_candidates, workingset::View, AdjacencyList},
+    neighbor::Neighbor,
+    ANNError, ANNResult,
+};
 use diskann_providers::storage::{
     get_compressed_pq_file, get_disk_index_file, get_pq_pivot_file, FileStorageProvider, PQStorage,
 };
 use diskann_providers::utils::{ParallelIteratorInPool, RayonThreadPoolRef};
+use diskann_quantization::CompressInto;
 use diskann_utils::views::MatrixView;
 use diskann_vector::{
     distance::{Metric, SquaredL2},
-    PureDistanceFunction,
+    DistanceFunction, PureDistanceFunction,
 };
 use rayon::prelude::*;
 
 use crate::{
     data_model::{AdHoc, CachePolicyKind, CachingStrategy, GraphHeader},
-    search::provider::{
-        disk_provider::DiskIndexSearcher, disk_vertex_provider_factory::DiskVertexProviderFactory,
+    search::{
+        pq::PQData,
+        provider::{
+            disk_provider::DiskIndexSearcher,
+            disk_vertex_provider_factory::DiskVertexProviderFactory,
+        },
     },
     storage::disk_index_reader::DiskIndexReader,
     utils::AlignedFileReaderFactory,
@@ -51,6 +61,7 @@ pub struct BatchInsertConfig {
     pub threads: usize,
     pub search_list: u32,
     pub beam_width: usize,
+    /// Occlusion ratio in Euclidean distance units.
     pub alpha: f32,
     pub cache: BatchCache,
 }
@@ -58,7 +69,13 @@ pub struct BatchInsertConfig {
 /// Search read counts and elapsed time for the two batch phases.
 #[derive(Debug)]
 pub struct BatchInsertStats {
+    pub pq_encode_time: Duration,
     pub search_time: Duration,
+    pub insert_prune_time: Duration,
+    pub patch_prune_time: Duration,
+    pub write_time: Duration,
+    pub repair_time: Duration,
+    pub repaired_nodes: usize,
     pub patch_time: Duration,
     pub record_requests: u64,
     pub read_requests: u64,
@@ -131,14 +148,6 @@ impl Layout {
         )
     }
 
-    fn vector(&self, file: &mut File, id: u32) -> ANNResult<Vec<f32>> {
-        let (block, offset) = self.position(id);
-        file.seek(SeekFrom::Start(block * self.block as u64 + offset as u64))?;
-        let mut vector = vec![0.0; self.vector_bytes / 4];
-        file.read_f32_into::<LittleEndian>(&mut vector)?;
-        Ok(vector)
-    }
-
     fn neighbors(&self, record: &[u8], count: u32) -> ANNResult<Vec<u32>> {
         let mut bytes = &record[self.vector_bytes..];
         let degree = bytes.read_u32::<LittleEndian>()? as usize;
@@ -168,49 +177,123 @@ fn invalid(message: &'static str) -> ANNError {
     ANNError::log_index_error(message)
 }
 
-fn l2(left: &[f32], right: &[f32]) -> f32 {
-    SquaredL2::evaluate(left, right)
+#[derive(Clone, Copy)]
+struct Codes<'a> {
+    base: &'a PQData,
+    appended: &'a [u8],
+    base_count: u32,
+    chunks: usize,
 }
 
-// Use exact squared L2 and deterministic ID tie breaking for both edge directions.
-fn prune(
-    center: &[f32],
-    mut candidates: Vec<(u32, Vec<f32>)>,
-    degree: usize,
-    alpha: f32,
-) -> Vec<u32> {
-    let mut distances: Vec<_> = candidates
-        .iter()
-        .map(|(id, v)| (l2(center, v), *id))
-        .collect();
-    let mut indices: Vec<_> = (0..candidates.len()).collect();
-    indices.sort_unstable_by(|&a, &b| {
-        distances[a]
-            .0
-            .total_cmp(&distances[b].0)
-            .then(distances[a].1.cmp(&distances[b].1))
-    });
-    let mut kept = Vec::with_capacity(degree);
-    for i in indices {
-        let distance = distances[i].0;
-        if distance < 0.0 {
-            continue;
-        }
-        kept.push(candidates[i].0);
-        if kept.len() == degree {
-            break;
-        }
-        let vector = std::mem::take(&mut candidates[i].1);
-        for (j, (_, candidate)) in candidates.iter().enumerate() {
-            if !candidate.is_empty()
-                && distances[j].0 >= 0.0
-                && alpha * l2(&vector, candidate) <= distances[j].0
-            {
-                distances[j].0 = -1.0;
-            }
+impl View<u32> for Codes<'_> {
+    type ElementRef<'a> = &'a [u8];
+    type Element<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
+
+    fn get(&self, id: u32) -> Option<Self::Element<'_>> {
+        if id < self.base_count {
+            self.base.pq_compressed_data().get_row(id as usize)
+        } else {
+            let offset = (id - self.base_count) as usize * self.chunks;
+            self.appended.get(offset..offset + self.chunks)
         }
     }
-    kept
+}
+
+struct PqDistance {
+    centers: usize,
+    // One symmetric squared-distance lookup table per PQ chunk.
+    tables: Vec<f32>,
+}
+
+impl DistanceFunction<&[u8], &[u8], f32> for PqDistance {
+    fn evaluate_similarity(&self, left: &[u8], right: &[u8]) -> f32 {
+        let stride = self.centers * self.centers;
+        left.iter()
+            .zip(right)
+            .zip(self.tables.chunks_exact(stride))
+            .map(|((&l, &r), table)| table[l as usize * self.centers + r as usize])
+            .sum::<f32>()
+            .sqrt()
+    }
+}
+
+struct PqPruner<'a> {
+    config: config::Config,
+    codes: Codes<'a>,
+    distance: PqDistance,
+}
+
+impl PqPruner<'_> {
+    fn prune(&self, center: u32, candidates: impl Iterator<Item = u32>) -> AdjacencyList<u32> {
+        let code = self
+            .codes
+            .get(center)
+            .expect("center is in the merged PQ data");
+        let candidates = candidates
+            .map(|id| {
+                let other = self
+                    .codes
+                    .get(id)
+                    .expect("candidate is in the merged PQ data");
+                Neighbor::new(id, self.distance.evaluate_similarity(code, other))
+            })
+            .collect();
+        prune_candidates(&self.config, center, candidates, self.codes, &self.distance)
+    }
+}
+
+fn encode_for_pruning(
+    pq: &PQData,
+    pivots: &str,
+    codes: &str,
+    vectors: MatrixView<'_, f32>,
+    pool: RayonThreadPoolRef<'_>,
+) -> ANNResult<(Vec<u8>, PqDistance)> {
+    let chunks = pq.get_num_chunks();
+    let centers = pq.get_num_centers();
+    let dim = pq.get_dim();
+    if dim != vectors.ncols() || centers > 256 || chunks == 0 {
+        return Err(invalid("unsupported PQ schema for batch insertion"));
+    }
+    if pq
+        .pq_compressed_data()
+        .as_slice()
+        .iter()
+        .any(|&id| id as usize >= centers)
+    {
+        return Err(invalid("old PQ code exceeds the number of centers"));
+    }
+    let storage = PQStorage::new(pivots, codes, None);
+    let (raw_pivots, _, offsets) =
+        storage.load_existing_pivot_data(&chunks, &centers, &dim, &FileStorageProvider)?;
+    let mut appended = vec![0u8; vectors.nrows() * chunks];
+    appended
+        .par_chunks_mut(chunks)
+        .enumerate()
+        .try_for_each_in_pool(pool, |(row, code)| {
+            pq.pq_table()
+                .compress_into(vectors.row(row), code)
+                .map_err(ANNError::log_index_error)
+        })?;
+    let mut tables = vec![0.0; chunks * centers * centers];
+    tables
+        .par_chunks_mut(centers * centers)
+        .zip(offsets.par_windows(2))
+        .for_each_in_pool(pool, |(table, bounds)| {
+            for i in 0..centers {
+                for j in 0..i {
+                    let left = &raw_pivots[i * dim + bounds[0]..i * dim + bounds[1]];
+                    let right = &raw_pivots[j * dim + bounds[0]..j * dim + bounds[1]];
+                    let distance = SquaredL2::evaluate(left, right);
+                    table[i * centers + j] = distance;
+                    table[j * centers + i] = distance;
+                }
+            }
+        });
+    Ok((appended, PqDistance { centers, tables }))
 }
 
 /// Insert all rows, dispatching searches in the supplied permutation of row IDs.
@@ -224,8 +307,7 @@ pub fn batch_insert_f32_l2(
     config: &BatchInsertConfig,
 ) -> ANNResult<BatchInsertStats> {
     let graph_path = get_disk_index_file(base_prefix);
-    let mut source = File::open(&graph_path)?;
-    let layout = Layout::read(&mut source)?;
+    let layout = Layout::read(&mut File::open(&graph_path)?)?;
     let count = layout
         .count
         .checked_add(u32::try_from(vectors.nrows())?)
@@ -296,6 +378,32 @@ pub fn batch_insert_f32_l2(
         .num_threads(config.threads)
         .build()
         .map_err(ANNError::log_index_error)?;
+    let pool = RayonThreadPoolRef::new(&pool);
+    let pq_config = config::Builder::new_with(
+        layout.degree,
+        config::MaxDegree::Same,
+        config.search_list as usize,
+        config::PruneKind::TriangleInequality,
+        |builder| {
+            builder.alpha(config.alpha);
+        },
+    )
+    .build()
+    .map_err(ANNError::log_index_error)?;
+    let pq = reader.get_pq_data();
+    let start = Instant::now();
+    let (appended, distance) = encode_for_pruning(&pq, &pivot_path, &code_path, vectors, pool)?;
+    let pq_encode_time = start.elapsed();
+    let pruner = PqPruner {
+        config: pq_config,
+        distance,
+        codes: Codes {
+            base: &pq,
+            appended: &appended,
+            base_count: layout.count,
+            chunks: pq.get_num_chunks(),
+        },
+    };
     let searcher = DiskIndexSearcher::new(
         config.threads,
         usize::MAX,
@@ -304,42 +412,30 @@ pub fn batch_insert_f32_l2(
         Metric::L2,
         None,
     )?;
+
     fs::create_dir(output)?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-
     let start = Instant::now();
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
     let results = (0..config.threads)
         .into_par_iter()
         .map(|_| {
             let mut local = Vec::new();
-            loop {
-                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&row) = order.get(slot) else { break };
-                let mut result = searcher.search(
+            while let Some(&row) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let (expanded, reads, requests) = searcher.search_expanded(
                     vectors.row(row),
-                    config.search_list.min(layout.count),
-                    config.search_list,
-                    Some(config.beam_width),
-                    None,
-                    false,
+                    config.search_list as usize,
+                    config.beam_width,
                 )?;
-                result.results.truncate(result.stats.result_count as usize);
-                let stats = result.stats.query_statistics;
-                let ids = result
-                    .results
-                    .into_iter()
-                    .map(|item| item.vertex_id)
-                    .collect::<Vec<_>>();
-                local.push((row, ids, stats));
+                local.push((row, expanded.visited, reads, requests));
             }
             Ok(local)
         })
-        .collect_in_pool::<ANNResult<Vec<_>>>(RayonThreadPoolRef::new(&pool))?;
+        .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
     let search_time = start.elapsed();
     drop(searcher);
 
@@ -347,43 +443,41 @@ pub fn batch_insert_f32_l2(
     let mut candidates = vec![Vec::new(); vectors.nrows()];
     let mut read_requests = 0;
     let mut record_requests = 0;
-    for (row, ids, stats) in results.into_iter().flatten() {
-        candidates[row] = ids;
-        read_requests += u64::from(stats.total_io_operations);
-        record_requests += u64::from(stats.total_vertices_loaded);
+    for (row, expanded, reads, requests) in results.into_iter().flatten() {
+        candidates[row] = expanded;
+        read_requests += reads;
+        record_requests += requests;
     }
+    let outgoing = candidates
+        .par_iter()
+        .enumerate()
+        .map(|(row, expanded)| {
+            pruner.prune(layout.count + row as u32, expanded.iter().map(|n| n.id))
+        })
+        .collect_in_pool::<Vec<_>>(pool);
     let mut reverse = BTreeMap::<u32, Vec<u32>>::new();
-    let mut outgoing = Vec::with_capacity(vectors.nrows());
-    for (row, ids) in candidates.iter_mut().enumerate() {
-        ids.sort_unstable();
-        ids.dedup();
-        if ids.is_empty() || ids.iter().any(|&id| id >= layout.count) {
+    for (row, neighbors) in outgoing.iter().enumerate() {
+        if neighbors.is_empty() {
             return Err(invalid(
-                "search failed to supply valid insertion candidates",
+                "insertion search did not yield a nonempty outgoing adjacency",
             ));
         }
-        let ranked = ids
-            .iter()
-            .copied()
-            .map(|id| Ok((id, layout.vector(&mut source, id)?)))
-            .collect::<ANNResult<Vec<_>>>()?;
-        let neighbors = prune(vectors.row(row), ranked, layout.degree, config.alpha);
-        for &id in &neighbors {
+        for &id in neighbors.iter() {
             reverse
                 .entry(id)
                 .or_default()
                 .push(layout.count + row as u32);
         }
-        outgoing.push(neighbors);
     }
+    let insert_prune_time = start.elapsed();
 
+    let start = Instant::now();
     let prefix = staging.path().join("index");
     let prefix = prefix
         .to_str()
         .ok_or_else(|| invalid("output path must be UTF-8"))?;
-    let (patched_blocks, new_nodes_with_backlinks) = patch(
+    let patch = patch(
         &layout,
-        &mut source,
         File::open(graph_path)?,
         &get_disk_index_file(prefix),
         count,
@@ -391,43 +485,59 @@ pub fn batch_insert_f32_l2(
         &reverse,
         &outgoing,
         &candidates,
-        config.alpha,
+        &pruner,
+        pool,
     )?;
-    extend_pq(
+    let publish = Instant::now();
+    write_pq(
         &pivot_path,
         &code_path,
         prefix,
-        reader.get_pq_data().get_num_chunks(),
+        pq.get_num_chunks(),
         layout.count,
         count,
-        vectors,
+        &appended,
     )?;
     File::open(staging.path())?.sync_all()?;
     fs::rename(staging.path(), output)?;
     File::open(parent)?.sync_all()?;
     Ok(BatchInsertStats {
+        pq_encode_time,
         search_time,
+        insert_prune_time,
+        patch_prune_time: patch.merge_time,
+        write_time: patch.write_time + publish.elapsed(),
+        repair_time: patch.repair_time,
+        repaired_nodes: patch.repaired_nodes,
         patch_time: start.elapsed(),
         record_requests,
         read_requests,
-        patched_blocks,
-        new_nodes_with_backlinks,
+        patched_blocks: patch.blocks,
+        new_nodes_with_backlinks: outgoing.len(),
     })
+}
+
+struct PatchStats {
+    blocks: u64,
+    merge_time: Duration,
+    write_time: Duration,
+    repair_time: Duration,
+    repaired_nodes: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn patch(
     layout: &Layout,
-    source: &mut File,
     sequential: File,
     destination: &str,
     count: u32,
     vectors: MatrixView<'_, f32>,
     reverse: &BTreeMap<u32, Vec<u32>>,
-    outgoing: &[Vec<u32>],
-    search_candidates: &[Vec<u32>],
-    alpha: f32,
-) -> ANNResult<(u64, usize)> {
+    outgoing: &[AdjacencyList<u32>],
+    search_candidates: &[Vec<Neighbor<u32>>],
+    pruner: &PqPruner<'_>,
+    pool: RayonThreadPoolRef<'_>,
+) -> ANNResult<PatchStats> {
     let output = OpenOptions::new()
         .read(true)
         .write(true)
@@ -447,65 +557,88 @@ fn patch(
     )
     .to_bytes()?;
     block[8..8 + header.len()].copy_from_slice(&header);
+    let write = Instant::now();
     out.write_all(&block)?;
-
+    let mut write_time = write.elapsed();
+    let mut merge_time = Duration::ZERO;
     let mut patched = BTreeSet::new();
-    let mut attached = vec![false; vectors.nrows()];
-    for first in (0..count).step_by(layout.per_block) {
-        block.fill(0);
-        if first < layout.count {
-            input.read_exact(&mut block)?;
-        }
-        let mut changed = false;
-        for id in first..count.min(first.saturating_add(layout.per_block as u32)) {
-            let (_, offset) = layout.position(id);
-            let record = &mut block[offset..offset + layout.node];
-            if id >= layout.count {
-                let row = (id - layout.count) as usize;
-                let mut bytes = &mut record[..layout.vector_bytes];
-                for &value in vectors.row(row) {
-                    bytes.write_f32::<LittleEndian>(value)?;
-                }
-                layout.set_neighbors(record, &outgoing[row])?;
-                changed = true;
-            } else if let Some(proposals) = reverse.get(&id) {
-                let mut ids = layout.neighbors(record, layout.count)?;
-                ids.extend(proposals.iter().copied());
-                ids.sort_unstable();
-                ids.dedup();
-                ids.retain(|&neighbor| neighbor != id);
-                if ids.len() > layout.degree {
-                    let center = layout.vector(source, id)?;
-                    let candidates = ids
-                        .into_iter()
-                        .map(|neighbor| {
-                            let vector = if neighbor < layout.count {
-                                layout.vector(source, neighbor)?
-                            } else {
-                                vectors.row((neighbor - layout.count) as usize).to_vec()
-                            };
-                            Ok((neighbor, vector))
-                        })
-                        .collect::<ANNResult<Vec<_>>>()?;
-                    ids = prune(&center, candidates, layout.degree, alpha);
-                }
-                for &neighbor in &ids {
-                    if neighbor >= layout.count {
-                        attached[(neighbor - layout.count) as usize] = true;
+    let attached: Vec<_> = (0..vectors.nrows())
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    const BLOCKS_PER_WINDOW: usize = 256;
+    let old_blocks = (layout.count as usize).div_ceil(layout.per_block);
+    let total_blocks = (count as usize).div_ceil(layout.per_block);
+    let mut window = vec![0_u8; BLOCKS_PER_WINDOW * layout.block];
+    for first_block in (0..total_blocks).step_by(BLOCKS_PER_WINDOW) {
+        let blocks = BLOCKS_PER_WINDOW.min(total_blocks - first_block);
+        let bytes = &mut window[..blocks * layout.block];
+        let old_bytes = blocks.min(old_blocks.saturating_sub(first_block)) * layout.block;
+        input.read_exact(&mut bytes[..old_bytes])?;
+        bytes[old_bytes..].fill(0);
+        let merge = Instant::now();
+        let changed = bytes
+            .par_chunks_mut(layout.block)
+            .enumerate()
+            .map(|(index, block)| {
+                let block_index = first_block + index;
+                let first = block_index * layout.per_block;
+                let mut changed = false;
+                for id in first..(count as usize).min(first + layout.per_block) {
+                    let offset = (id - first) * layout.node;
+                    let record = &mut block[offset..offset + layout.node];
+                    if id >= layout.count as usize {
+                        let row = id - layout.count as usize;
+                        let mut bytes = &mut record[..layout.vector_bytes];
+                        for &value in vectors.row(row) {
+                            bytes.write_f32::<LittleEndian>(value)?;
+                        }
+                        layout.set_neighbors(record, &outgoing[row])?;
+                        changed = true;
+                    } else if let Some(proposals) = reverse.get(&(id as u32)) {
+                        let mut ids = layout.neighbors(record, layout.count)?;
+                        ids.extend(proposals.iter().copied());
+                        ids.sort_unstable();
+                        ids.dedup();
+                        ids.retain(|&neighbor| neighbor != id as u32);
+                        let pruned;
+                        let neighbors: &[u32] = if ids.len() > layout.degree {
+                            pruned = pruner.prune(id as u32, ids.into_iter());
+                            &pruned
+                        } else {
+                            &ids
+                        };
+                        for &neighbor in neighbors {
+                            if neighbor >= layout.count {
+                                attached[(neighbor - layout.count) as usize]
+                                    .store(true, Ordering::Relaxed);
+                            }
+                        }
+                        layout.set_neighbors(record, neighbors)?;
+                        changed = true;
                     }
                 }
-                layout.set_neighbors(record, &ids)?;
-                changed = true;
-            }
-        }
-        if changed {
-            patched.insert(layout.position(first).0);
-        }
-        out.write_all(&block)?;
+                Ok(changed)
+            })
+            .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
+        patched.extend(
+            changed
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, flag)| flag.then_some((first_block + i + 1) as u64)),
+        );
+        merge_time += merge.elapsed();
+        let write = Instant::now();
+        out.write_all(bytes)?;
+        write_time += write.elapsed();
     }
+
+    let write = Instant::now();
     out.flush()?;
+    write_time += write.elapsed();
+    let repair = Instant::now();
+    let mut repaired_nodes = 0;
     for (row, has_backlink) in attached.iter().enumerate() {
-        if !has_backlink {
+        if !has_backlink.load(Ordering::Relaxed) {
             attach_isolated_node(
                 layout,
                 out.get_mut(),
@@ -515,10 +648,20 @@ fn patch(
                 &search_candidates[row],
                 &mut patched,
             )?;
+            repaired_nodes += 1;
         }
     }
+    let repair_time = repair.elapsed();
+    let write = Instant::now();
     out.get_ref().sync_all()?;
-    Ok((patched.len() as u64, outgoing.len()))
+    write_time += write.elapsed();
+    Ok(PatchStats {
+        blocks: patched.len() as u64,
+        merge_time,
+        write_time,
+        repair_time,
+        repaired_nodes,
+    })
 }
 
 fn attach_isolated_node(
@@ -527,12 +670,16 @@ fn attach_isolated_node(
     count: u32,
     id: u32,
     outgoing: &[u32],
-    candidates: &[u32],
+    candidates: &[Neighbor<u32>],
     patched: &mut BTreeSet<u64>,
 ) -> ANNResult<()> {
     let mut block = vec![0; layout.block];
     // Prefer a spare slot at a node the insertion search actually visited.
-    for &parent in outgoing.iter().chain(candidates) {
+    for parent in outgoing
+        .iter()
+        .copied()
+        .chain(candidates.iter().map(|n| n.id))
+    {
         let (sector, offset) = layout.position(parent);
         file.seek(SeekFrom::Start(sector * layout.block as u64))?;
         file.read_exact(&mut block)?;
@@ -548,53 +695,20 @@ fn attach_isolated_node(
         }
     }
 
-    // Subdivide an entry-point edge when all visited nodes are full. The displaced
-    // target remains reachable along entry -> new -> target, with bounded degree.
-    let entry = layout.header.metadata().medoid as u32;
-    let (sector, offset) = layout.position(entry);
-    file.seek(SeekFrom::Start(sector * layout.block as u64))?;
-    file.read_exact(&mut block)?;
-    let record = &mut block[offset..offset + layout.node];
-    let mut neighbors = layout.neighbors(record, count)?;
-    let displaced = *neighbors
-        .first()
-        .ok_or_else(|| invalid("empty entry-point adjacency"))?;
-    neighbors[0] = id;
-    layout.set_neighbors(record, &neighbors)?;
-    file.seek(SeekFrom::Start(sector * layout.block as u64))?;
-    file.write_all(&block)?;
-    patched.insert(sector);
-
-    let (sector, offset) = layout.position(id);
-    file.seek(SeekFrom::Start(sector * layout.block as u64))?;
-    file.read_exact(&mut block)?;
-    let record = &mut block[offset..offset + layout.node];
-    let mut neighbors = layout.neighbors(record, count)?;
-    if !neighbors.contains(&displaced) {
-        if neighbors.len() == layout.degree {
-            neighbors.pop();
-        }
-        neighbors.push(displaced);
-        layout.set_neighbors(record, &neighbors)?;
-        file.seek(SeekFrom::Start(sector * layout.block as u64))?;
-        file.write_all(&block)?;
-    }
-    Ok(())
+    Err(ANNError::log_index_error(format_args!(
+        "no spare slot in the expanded neighborhood for new node {id}"
+    )))
 }
 
-fn extend_pq(
+fn write_pq(
     pivots: &str,
     codes: &str,
     prefix: &str,
     chunks: usize,
     old: u32,
     count: u32,
-    vectors: MatrixView<'_, f32>,
+    appended: &[u8],
 ) -> ANNResult<()> {
-    let storage = PQStorage::new(pivots, codes, None);
-    let dim = vectors.ncols();
-    let (centers, centroid, offsets) =
-        storage.load_existing_pivot_data(&chunks, &256, &dim, &FileStorageProvider)?;
     let pivot_output = get_pq_pivot_file(prefix);
     fs::copy(pivots, &pivot_output)?;
     File::open(&pivot_output)?.sync_all()?;
@@ -611,24 +725,7 @@ fn extend_pq(
     if io::copy(&mut input, &mut out)? != u64::from(old) * chunks as u64 {
         return Err(invalid("invalid navigation PQ code length"));
     }
-    let mut code = vec![0; chunks];
-    let mut centered = vec![0.0; dim];
-    for row in 0..vectors.nrows() {
-        for ((target, &x), &mean) in centered.iter_mut().zip(vectors.row(row)).zip(&centroid) {
-            *target = x - mean;
-        }
-        for (byte, bounds) in code.iter_mut().zip(offsets.windows(2)) {
-            let range = bounds[0]..bounds[1];
-            *byte = centers
-                .chunks_exact(dim)
-                .enumerate()
-                .map(|(i, center)| (i, l2(&centered[range.clone()], &center[range.clone()])))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .ok_or_else(|| invalid("missing PQ centers"))?
-                .0 as u8;
-        }
-        out.write_all(&code)?;
-    }
+    out.write_all(appended)?;
     out.flush()?;
     out.get_ref().sync_all()?;
     Ok(())

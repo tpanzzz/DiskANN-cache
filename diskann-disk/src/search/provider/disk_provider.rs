@@ -19,7 +19,7 @@ use diskann::{
     graph::{
         self,
         glue::{self, DefaultPostProcessor, SearchPostProcess, SearchStrategy},
-        search::Knn,
+        search::{record::VisitedSearchRecord, Knn, RecordedKnn},
         search_output_buffer, DiskANNIndex,
     },
     neighbor::{Neighbor, NeighborPriorityQueue},
@@ -1018,6 +1018,32 @@ where
         }
 
         Ok(search_result)
+    }
+
+    /// Run graph navigation and return the nodes actually expanded by the beam.
+    /// This skips full-precision result reranking and its extra node reads.
+    pub(crate) fn search_expanded(
+        &self,
+        query: &[Data::VectorDataType],
+        search_list: usize,
+        beam_width: usize,
+    ) -> ANNResult<(VisitedSearchRecord<u32>, u64, u64)> {
+        let strategy = self.search_strategy(&|_| true);
+        let mut record = VisitedSearchRecord::new(search_list);
+        let search = RecordedKnn::new(Knn::new(1, search_list, Some(beam_width))?, &mut record);
+        self.runtime.block_on(self.index.search_with(
+            search,
+            &strategy,
+            glue::CopyIds,
+            &DefaultContext,
+            query,
+            &mut search_output_buffer::IdDistance::new(&mut [], &mut []),
+        ))?;
+        Ok((
+            record,
+            strategy.io_tracker.io_count() as u64,
+            strategy.io_tracker.vertices_loaded_count() as u64,
+        ))
     }
 
     /// Perform a raw search on the disk index.
