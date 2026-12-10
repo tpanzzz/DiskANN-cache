@@ -9,11 +9,11 @@
 mod hyperclock;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -74,13 +74,10 @@ pub struct BatchInsertStats {
     pub insert_prune_time: Duration,
     pub patch_prune_time: Duration,
     pub write_time: Duration,
-    pub repair_time: Duration,
-    pub repaired_nodes: usize,
     pub patch_time: Duration,
     pub record_requests: u64,
     pub read_requests: u64,
     pub patched_blocks: u64,
-    pub new_nodes_with_backlinks: usize,
 }
 
 struct Layout {
@@ -140,15 +137,7 @@ impl Layout {
         (1 + (count as u64).div_ceil(per_block as u64)) * block as u64
     }
 
-    fn position(&self, id: u32) -> (u64, usize) {
-        let id = id as usize;
-        (
-            1 + (id / self.per_block) as u64,
-            (id % self.per_block) * self.node,
-        )
-    }
-
-    fn neighbors(&self, record: &[u8], count: u32) -> ANNResult<Vec<u32>> {
+    fn neighbors(&self, record: &[u8]) -> ANNResult<Vec<u32>> {
         let mut bytes = &record[self.vector_bytes..];
         let degree = bytes.read_u32::<LittleEndian>()? as usize;
         if degree > self.degree {
@@ -156,7 +145,7 @@ impl Layout {
         }
         let mut ids = vec![0; degree];
         bytes.read_u32_into::<LittleEndian>(&mut ids)?;
-        if ids.iter().any(|&id| id >= count) {
+        if ids.iter().any(|&id| id >= self.count) {
             return Err(invalid("invalid neighbor ID in input graph"));
         }
         Ok(ids)
@@ -386,6 +375,7 @@ pub fn batch_insert_f32_l2(
         config::PruneKind::TriangleInequality,
         |builder| {
             builder.alpha(config.alpha);
+            builder.saturate_after_prune(true);
         },
     )
     .build()
@@ -470,6 +460,7 @@ pub fn batch_insert_f32_l2(
         }
     }
     let insert_prune_time = start.elapsed();
+    drop(candidates);
 
     let start = Instant::now();
     let prefix = staging.path().join("index");
@@ -484,7 +475,6 @@ pub fn batch_insert_f32_l2(
         vectors,
         &reverse,
         &outgoing,
-        &candidates,
         &pruner,
         pool,
     )?;
@@ -507,13 +497,10 @@ pub fn batch_insert_f32_l2(
         insert_prune_time,
         patch_prune_time: patch.merge_time,
         write_time: patch.write_time + publish.elapsed(),
-        repair_time: patch.repair_time,
-        repaired_nodes: patch.repaired_nodes,
         patch_time: start.elapsed(),
         record_requests,
         read_requests,
         patched_blocks: patch.blocks,
-        new_nodes_with_backlinks: outgoing.len(),
     })
 }
 
@@ -521,8 +508,6 @@ struct PatchStats {
     blocks: u64,
     merge_time: Duration,
     write_time: Duration,
-    repair_time: Duration,
-    repaired_nodes: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -534,16 +519,10 @@ fn patch(
     vectors: MatrixView<'_, f32>,
     reverse: &BTreeMap<u32, Vec<u32>>,
     outgoing: &[AdjacencyList<u32>],
-    search_candidates: &[Vec<Neighbor<u32>>],
     pruner: &PqPruner<'_>,
     pool: RayonThreadPoolRef<'_>,
 ) -> ANNResult<PatchStats> {
-    let output = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    let mut out = BufWriter::new(output);
+    let mut out = BufWriter::new(File::create_new(destination)?);
     let mut block = vec![0; layout.block];
     let mut input = BufReader::new(sequential);
     input.read_exact(&mut block)?;
@@ -561,10 +540,7 @@ fn patch(
     out.write_all(&block)?;
     let mut write_time = write.elapsed();
     let mut merge_time = Duration::ZERO;
-    let mut patched = BTreeSet::new();
-    let attached: Vec<_> = (0..vectors.nrows())
-        .map(|_| AtomicBool::new(false))
-        .collect();
+    let mut patched_blocks = 0;
     const BLOCKS_PER_WINDOW: usize = 256;
     let old_blocks = (layout.count as usize).div_ceil(layout.per_block);
     let total_blocks = (count as usize).div_ceil(layout.per_block);
@@ -595,7 +571,7 @@ fn patch(
                         layout.set_neighbors(record, &outgoing[row])?;
                         changed = true;
                     } else if let Some(proposals) = reverse.get(&(id as u32)) {
-                        let mut ids = layout.neighbors(record, layout.count)?;
+                        let mut ids = layout.neighbors(record)?;
                         ids.extend(proposals.iter().copied());
                         ids.sort_unstable();
                         ids.dedup();
@@ -607,12 +583,6 @@ fn patch(
                         } else {
                             &ids
                         };
-                        for &neighbor in neighbors {
-                            if neighbor >= layout.count {
-                                attached[(neighbor - layout.count) as usize]
-                                    .store(true, Ordering::Relaxed);
-                            }
-                        }
                         layout.set_neighbors(record, neighbors)?;
                         changed = true;
                     }
@@ -620,12 +590,7 @@ fn patch(
                 Ok(changed)
             })
             .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
-        patched.extend(
-            changed
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, flag)| flag.then_some((first_block + i + 1) as u64)),
-        );
+        patched_blocks += changed.into_iter().filter(|changed| *changed).count() as u64;
         merge_time += merge.elapsed();
         let write = Instant::now();
         out.write_all(bytes)?;
@@ -634,70 +599,13 @@ fn patch(
 
     let write = Instant::now();
     out.flush()?;
-    write_time += write.elapsed();
-    let repair = Instant::now();
-    let mut repaired_nodes = 0;
-    for (row, has_backlink) in attached.iter().enumerate() {
-        if !has_backlink.load(Ordering::Relaxed) {
-            attach_isolated_node(
-                layout,
-                out.get_mut(),
-                count,
-                layout.count + row as u32,
-                &outgoing[row],
-                &search_candidates[row],
-                &mut patched,
-            )?;
-            repaired_nodes += 1;
-        }
-    }
-    let repair_time = repair.elapsed();
-    let write = Instant::now();
     out.get_ref().sync_all()?;
     write_time += write.elapsed();
     Ok(PatchStats {
-        blocks: patched.len() as u64,
+        blocks: patched_blocks,
         merge_time,
         write_time,
-        repair_time,
-        repaired_nodes,
     })
-}
-
-fn attach_isolated_node(
-    layout: &Layout,
-    file: &mut File,
-    count: u32,
-    id: u32,
-    outgoing: &[u32],
-    candidates: &[Neighbor<u32>],
-    patched: &mut BTreeSet<u64>,
-) -> ANNResult<()> {
-    let mut block = vec![0; layout.block];
-    // Prefer a spare slot at a node the insertion search actually visited.
-    for parent in outgoing
-        .iter()
-        .copied()
-        .chain(candidates.iter().map(|n| n.id))
-    {
-        let (sector, offset) = layout.position(parent);
-        file.seek(SeekFrom::Start(sector * layout.block as u64))?;
-        file.read_exact(&mut block)?;
-        let record = &mut block[offset..offset + layout.node];
-        let mut neighbors = layout.neighbors(record, count)?;
-        if neighbors.len() < layout.degree {
-            neighbors.push(id);
-            layout.set_neighbors(record, &neighbors)?;
-            file.seek(SeekFrom::Start(sector * layout.block as u64))?;
-            file.write_all(&block)?;
-            patched.insert(sector);
-            return Ok(());
-        }
-    }
-
-    Err(ANNError::log_index_error(format_args!(
-        "no spare slot in the expanded neighborhood for new node {id}"
-    )))
 }
 
 fn write_pq(

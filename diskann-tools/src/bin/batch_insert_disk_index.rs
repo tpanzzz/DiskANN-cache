@@ -34,7 +34,7 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 100)]
     search_list: u32,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 4)]
     beam_width: usize,
     /// Occlusion ratio in Euclidean distance units.
     #[arg(long, default_value_t = 1.2)]
@@ -88,14 +88,11 @@ fn main() -> Result<()> {
             "insert_prune_seconds": stats.insert_prune_time.as_secs_f64(),
             "patch_prune_seconds": stats.patch_prune_time.as_secs_f64(),
             "write_seconds": stats.write_time.as_secs_f64(),
-            "repair_seconds": stats.repair_time.as_secs_f64(),
-            "repaired_nodes": stats.repaired_nodes,
             "search_seconds": stats.search_time.as_secs_f64(),
             "patch_seconds": stats.patch_time.as_secs_f64(),
             "record_requests": stats.record_requests,
             "read_requests": stats.read_requests,
             "patched_blocks": stats.patched_blocks,
-            "new_nodes_with_backlinks": stats.new_nodes_with_backlinks,
         })
     );
     Ok(())
