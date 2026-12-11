@@ -1022,7 +1022,7 @@ where
 
     /// Run graph navigation and return the nodes actually expanded by the beam.
     /// This skips full-precision result reranking and its extra node reads.
-    pub(crate) fn search_expanded(
+    pub fn search_expanded(
         &self,
         query: &[Data::VectorDataType],
         search_list: usize,
