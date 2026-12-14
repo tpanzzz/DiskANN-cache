@@ -74,7 +74,11 @@ pub struct BatchInsertStats {
     pub pq_encode_time: Duration,
     pub search_time: Duration,
     pub insert_prune_time: Duration,
+    /// Window merge time overlaps sequential reads and writes.
     pub patch_prune_time: Duration,
+    pub patch_read_time: Duration,
+    pub graph_sync_time: Duration,
+    pub publish_time: Duration,
     pub write_time: Duration,
     pub patch_time: Duration,
     pub record_requests: u64,
@@ -503,12 +507,16 @@ pub fn batch_insert_f32_l2(
     File::open(staging.path())?.sync_all()?;
     fs::rename(staging.path(), output)?;
     File::open(parent)?.sync_all()?;
+    let publish_time = publish.elapsed();
     Ok(BatchInsertStats {
         pq_encode_time,
         search_time,
         insert_prune_time,
         patch_prune_time: patch.merge_time,
-        write_time: patch.write_time + publish.elapsed(),
+        patch_read_time: patch.read_time,
+        graph_sync_time: patch.sync_time,
+        publish_time,
+        write_time: patch.write_time + publish_time,
         patch_time: start.elapsed(),
         record_requests,
         read_requests,
@@ -588,7 +596,10 @@ impl ReverseEdges {
     }
 }
 
+#[derive(Default)]
 struct PatchStats {
+    read_time: Duration,
+    sync_time: Duration,
     blocks: u64,
     merge_time: Duration,
     write_time: Duration,
@@ -622,74 +633,127 @@ fn patch(
     block[8..8 + header.len()].copy_from_slice(&header);
     let write = Instant::now();
     out.write_all(&block)?;
-    let mut write_time = write.elapsed();
-    let mut merge_time = Duration::ZERO;
-    let mut patched_blocks = 0;
+    let header_time = write.elapsed();
     const BLOCKS_PER_WINDOW: usize = 4096;
     let old_blocks = (layout.count as usize).div_ceil(layout.per_block);
     let total_blocks = (count as usize).div_ceil(layout.per_block);
-    let mut window = vec![0_u8; BLOCKS_PER_WINDOW * layout.block];
-    for first_block in (0..total_blocks).step_by(BLOCKS_PER_WINDOW) {
-        let blocks = BLOCKS_PER_WINDOW.min(total_blocks - first_block);
-        let bytes = &mut window[..blocks * layout.block];
-        let old_bytes = blocks.min(old_blocks.saturating_sub(first_block)) * layout.block;
-        input.read_exact(&mut bytes[..old_bytes])?;
-        bytes[old_bytes..].fill(0);
-        let merge = Instant::now();
-        let changed = bytes
-            .par_chunks_mut(layout.block)
-            .enumerate()
-            .map(|(index, block)| {
-                let block_index = first_block + index;
-                let first = block_index * layout.per_block;
-                let mut changed = false;
-                for id in first..(count as usize).min(first + layout.per_block) {
-                    let offset = (id - first) * layout.node;
-                    let record = &mut block[offset..offset + layout.node];
-                    if id >= layout.count as usize {
-                        let row = id - layout.count as usize;
-                        let mut bytes = &mut record[..layout.vector_bytes];
-                        for &value in vectors.row(row) {
-                            bytes.write_f32::<LittleEndian>(value)?;
+    let byte_count = |blocks: usize| {
+        blocks
+            .checked_mul(layout.block)
+            .ok_or_else(|| invalid("patch byte count overflow"))
+    };
+    let mut stats = pipeline_windows(
+        &mut input,
+        &mut out,
+        byte_count(old_blocks)?,
+        byte_count(total_blocks)?,
+        byte_count(BLOCKS_PER_WINDOW)?,
+        pool,
+        |offset, bytes| {
+            let first_block = offset / layout.block;
+            let changed = bytes
+                .par_chunks_mut(layout.block)
+                .enumerate()
+                .map(|(index, block)| {
+                    let block_index = first_block + index;
+                    let first = block_index * layout.per_block;
+                    let mut changed = false;
+                    for id in first..(count as usize).min(first + layout.per_block) {
+                        let offset = (id - first) * layout.node;
+                        let record = &mut block[offset..offset + layout.node];
+                        if id >= layout.count as usize {
+                            let row = id - layout.count as usize;
+                            let mut bytes = &mut record[..layout.vector_bytes];
+                            for &value in vectors.row(row) {
+                                bytes.write_f32::<LittleEndian>(value)?;
+                            }
+                            layout.set_neighbors(record, &outgoing[row])?;
+                            changed = true;
+                        } else if let Some(proposals) = reverse.get(id) {
+                            let mut ids = layout.neighbors(record)?;
+                            ids.extend(proposals.iter().copied());
+                            ids.sort_unstable();
+                            ids.dedup();
+                            ids.retain(|&neighbor| neighbor != id as u32);
+                            let pruned;
+                            let neighbors: &[u32] = if ids.len() > layout.degree {
+                                pruned = pruner.prune(id as u32, ids.into_iter());
+                                &pruned
+                            } else {
+                                &ids
+                            };
+                            layout.set_neighbors(record, neighbors)?;
+                            changed = true;
                         }
-                        layout.set_neighbors(record, &outgoing[row])?;
-                        changed = true;
-                    } else if let Some(proposals) = reverse.get(id) {
-                        let mut ids = layout.neighbors(record)?;
-                        ids.extend(proposals.iter().copied());
-                        ids.sort_unstable();
-                        ids.dedup();
-                        ids.retain(|&neighbor| neighbor != id as u32);
-                        let pruned;
-                        let neighbors: &[u32] = if ids.len() > layout.degree {
-                            pruned = pruner.prune(id as u32, ids.into_iter());
-                            &pruned
-                        } else {
-                            &ids
-                        };
-                        layout.set_neighbors(record, neighbors)?;
-                        changed = true;
                     }
-                }
-                Ok(changed)
-            })
-            .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
-        patched_blocks += changed.into_iter().filter(|changed| *changed).count() as u64;
-        merge_time += merge.elapsed();
-        let write = Instant::now();
-        out.write_all(bytes)?;
-        write_time += write.elapsed();
-    }
-
-    let write = Instant::now();
+                    Ok(changed)
+                })
+                .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
+            Ok(changed.into_iter().filter(|changed| *changed).count() as u64)
+        },
+    )?;
+    let sync = Instant::now();
     out.flush()?;
     out.get_ref().sync_all()?;
-    write_time += write.elapsed();
-    Ok(PatchStats {
-        blocks: patched_blocks,
-        merge_time,
-        write_time,
-    })
+    stats.sync_time = sync.elapsed();
+    stats.write_time += header_time + stats.sync_time;
+    Ok(stats)
+}
+
+// While one buffer is being patched, drain the previous window from the
+// other buffer and refill it for the next iteration. No extra worker pool,
+// out-of-order writes, or outstanding writes when returning an error.
+fn pipeline_windows(
+    input: &mut (impl Read + Send),
+    output: &mut (impl Write + Send),
+    old_bytes: usize,
+    total_bytes: usize,
+    window_bytes: usize,
+    pool: RayonThreadPoolRef<'_>,
+    merge: impl Fn(usize, &mut [u8]) -> ANNResult<u64> + Sync,
+) -> ANNResult<PatchStats> {
+    let size = total_bytes.min(window_bytes);
+    let mut current = vec![0; size];
+    let mut spare = vec![0; size];
+    let mut stats = PatchStats::default();
+    let mut previous = 0;
+    let start = Instant::now();
+    input.read_exact(&mut current[..old_bytes.min(size)])?;
+    stats.read_time = start.elapsed();
+    for offset in (0..total_bytes).step_by(size) {
+        let len = size.min(total_bytes - offset);
+        let next = offset + len;
+        let next_len = size.min(total_bytes - next);
+        let read_len = next_len.min(old_bytes.saturating_sub(next));
+        let (changed, io) = pool.install(|| {
+            rayon::join(
+                || {
+                    let start = Instant::now();
+                    let result = merge(offset, &mut current[..len]);
+                    stats.merge_time += start.elapsed();
+                    result
+                },
+                || -> io::Result<()> {
+                    let start = Instant::now();
+                    output.write_all(&spare[..previous])?;
+                    stats.write_time += start.elapsed();
+                    let start = Instant::now();
+                    input.read_exact(&mut spare[..read_len])?;
+                    spare[read_len..next_len].fill(0);
+                    stats.read_time += start.elapsed();
+                    Ok(())
+                },
+            )
+        });
+        io?;
+        stats.blocks += changed?;
+        std::mem::swap(&mut current, &mut spare);
+        previous = len;
+    }
+    let write = Instant::now();
+    output.write_all(&spare[..previous])?;
+    stats.write_time += write.elapsed();
+    Ok(stats)
 }
 
 fn write_pq(
@@ -726,6 +790,72 @@ fn write_pq(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_preserves_order_and_zeroes_appended_bytes() {
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let pool = RayonThreadPoolRef::new(&pool);
+            for (old, total) in [(3, 4), (8, 8), (8, 16), (11, 13), (13, 37), (32, 33)] {
+                let mut input = vec![99; old];
+                let mut output = Vec::new();
+                let stats = pipeline_windows(
+                    &mut input.as_slice(),
+                    &mut output,
+                    old,
+                    total,
+                    8,
+                    pool,
+                    |offset, bytes| {
+                        for (i, byte) in bytes.iter_mut().enumerate() {
+                            *byte += (offset + i) as u8;
+                        }
+                        Ok(bytes.len() as u64)
+                    },
+                )
+                .unwrap();
+                input.resize(total, 0);
+                for (i, byte) in input.iter_mut().enumerate() {
+                    *byte += i as u8;
+                }
+                assert_eq!(output, input);
+                assert_eq!(stats.blocks, total as u64);
+            }
+            assert!(pipeline_windows(
+                &mut &[0u8; 8][..],
+                &mut Vec::new(),
+                9,
+                16,
+                8,
+                pool,
+                |_, _| Ok(1)
+            )
+            .is_err());
+            assert!(pipeline_windows(
+                &mut &[0u8; 8][..],
+                &mut &mut [0u8; 7][..],
+                8,
+                16,
+                8,
+                pool,
+                |_, _| Ok(1)
+            )
+            .is_err());
+            assert!(pipeline_windows(
+                &mut &[0u8; 8][..],
+                &mut Vec::new(),
+                8,
+                16,
+                8,
+                pool,
+                |_, _| Err(invalid("merge"))
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn pq_distances_preserve_float_bits() {
