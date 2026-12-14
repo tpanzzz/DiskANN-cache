@@ -200,7 +200,30 @@ struct PqDistance {
 }
 
 impl DistanceFunction<&[u8], &[u8], f32> for PqDistance {
+    #[inline]
     fn evaluate_similarity(&self, left: &[u8], right: &[u8]) -> f32 {
+        // Give the compiler fixed trip counts and statically bounded indices.
+        // Preserve the generic path's sequential f32 sum and Euclidean units.
+        if self.centers == 256 {
+            if let (Ok(a), Ok(b), Ok(table)) = (
+                <&[u8; 16]>::try_from(left),
+                <&[u8; 16]>::try_from(right),
+                <&[f32; 16 * 65536]>::try_from(self.tables.as_slice()),
+            ) {
+                let mut sum = 0.0f32;
+                for i in 0..16 {
+                    let pair = u16::from_be_bytes([a[i], b[i]]);
+                    sum += table[i * 65536 + usize::from(pair)];
+                }
+                return sum.sqrt();
+            }
+        }
+        self.generic_distance(left, right)
+    }
+}
+
+impl PqDistance {
+    fn generic_distance(&self, left: &[u8], right: &[u8]) -> f32 {
         let stride = self.centers * self.centers;
         left.iter()
             .zip(right)
@@ -703,6 +726,28 @@ fn write_pq(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_distances_preserve_float_bits() {
+        for (chunks, centers) in [(16, 256), (8, 256), (16, 128)] {
+            let distance = PqDistance {
+                centers,
+                tables: (0..chunks * centers * centers)
+                    .map(|i| ((i * 37) % 65521) as f32 / 71.0)
+                    .collect(),
+            };
+            for row in 0..centers {
+                let a: Vec<_> = (0..chunks)
+                    .map(|i| ((row + i * 17) % centers) as u8)
+                    .collect();
+                let b: Vec<_> = a.iter().map(|&x| (centers - 1) as u8 - x).collect();
+                assert_eq!(
+                    distance.evaluate_similarity(&a, &b).to_bits(),
+                    distance.generic_distance(&a, &b).to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn reverse_edges_preserve_source_order_and_gaps() {
