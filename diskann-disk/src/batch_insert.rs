@@ -7,6 +7,8 @@
 
 #[cfg(feature = "hyperclock")]
 mod hyperclock;
+#[cfg(test)]
+mod patch_profile;
 
 use std::{
     collections::BTreeMap,
