@@ -445,20 +445,7 @@ pub fn batch_insert_f32_l2(
             pruner.prune(layout.count + row as u32, expanded.iter().map(|n| n.id))
         })
         .collect_in_pool::<Vec<_>>(pool);
-    let mut reverse = BTreeMap::<u32, Vec<u32>>::new();
-    for (row, neighbors) in outgoing.iter().enumerate() {
-        if neighbors.is_empty() {
-            return Err(invalid(
-                "insertion search did not yield a nonempty outgoing adjacency",
-            ));
-        }
-        for &id in neighbors.iter() {
-            reverse
-                .entry(id)
-                .or_default()
-                .push(layout.count + row as u32);
-        }
-    }
+    let reverse = ReverseEdges::build(layout.count, &outgoing)?;
     let insert_prune_time = start.elapsed();
     drop(candidates);
 
@@ -504,6 +491,78 @@ pub fn batch_insert_f32_l2(
     })
 }
 
+// Use contiguous proposal lists when the batch can amortize a per-node offset.
+// Tiny batches on large graphs keep the sparse representation.
+enum ReverseEdges {
+    Sparse(BTreeMap<u32, Vec<u32>>),
+    Dense {
+        offsets: Vec<usize>,
+        sources: Vec<u32>,
+    },
+}
+
+impl ReverseEdges {
+    fn build(base: u32, outgoing: &[AdjacencyList<u32>]) -> ANNResult<Self> {
+        let mut edges = 0usize;
+        for neighbors in outgoing {
+            if neighbors.is_empty() {
+                return Err(invalid(
+                    "insertion search did not yield a nonempty outgoing adjacency",
+                ));
+            }
+            edges = edges
+                .checked_add(neighbors.len())
+                .ok_or_else(|| invalid("too many reverse edges"))?;
+        }
+        if edges < base as usize / 4 {
+            let mut lists = BTreeMap::<u32, Vec<u32>>::new();
+            for (row, neighbors) in outgoing.iter().enumerate() {
+                for &target in neighbors.iter() {
+                    lists.entry(target).or_default().push(base + row as u32);
+                }
+            }
+            return Ok(Self::Sparse(lists));
+        }
+
+        let mut offsets = vec![0usize; base as usize + 1];
+        for neighbors in outgoing {
+            for &target in neighbors.iter() {
+                offsets[1..]
+                    .get_mut(target as usize)
+                    .map(|n| *n += 1)
+                    .ok_or_else(|| invalid("invalid reverse edge target"))?;
+            }
+        }
+        // Each cursor starts at its list's beginning and finishes at its
+        // exclusive end. This leaves the final CSR offsets in place.
+        let mut start = 0;
+        for cursor in &mut offsets[1..] {
+            let count = *cursor;
+            *cursor = start;
+            start += count;
+        }
+        let mut sources = vec![0; edges];
+        for (row, neighbors) in outgoing.iter().enumerate() {
+            for &target in neighbors.iter() {
+                let cursor = &mut offsets[target as usize + 1];
+                sources[*cursor] = base + row as u32;
+                *cursor += 1;
+            }
+        }
+        Ok(Self::Dense { offsets, sources })
+    }
+
+    fn get(&self, id: usize) -> Option<&[u32]> {
+        match self {
+            Self::Sparse(lists) => lists.get(&(id as u32)).map(Vec::as_slice),
+            Self::Dense { offsets, sources } => {
+                let list = &sources[offsets[id]..offsets[id + 1]];
+                (!list.is_empty()).then_some(list)
+            }
+        }
+    }
+}
+
 struct PatchStats {
     blocks: u64,
     merge_time: Duration,
@@ -517,7 +576,7 @@ fn patch(
     destination: &str,
     count: u32,
     vectors: MatrixView<'_, f32>,
-    reverse: &BTreeMap<u32, Vec<u32>>,
+    reverse: &ReverseEdges,
     outgoing: &[AdjacencyList<u32>],
     pruner: &PqPruner<'_>,
     pool: RayonThreadPoolRef<'_>,
@@ -541,7 +600,7 @@ fn patch(
     let mut write_time = write.elapsed();
     let mut merge_time = Duration::ZERO;
     let mut patched_blocks = 0;
-    const BLOCKS_PER_WINDOW: usize = 256;
+    const BLOCKS_PER_WINDOW: usize = 4096;
     let old_blocks = (layout.count as usize).div_ceil(layout.per_block);
     let total_blocks = (count as usize).div_ceil(layout.per_block);
     let mut window = vec![0_u8; BLOCKS_PER_WINDOW * layout.block];
@@ -570,7 +629,7 @@ fn patch(
                         }
                         layout.set_neighbors(record, &outgoing[row])?;
                         changed = true;
-                    } else if let Some(proposals) = reverse.get(&(id as u32)) {
+                    } else if let Some(proposals) = reverse.get(id) {
                         let mut ids = layout.neighbors(record)?;
                         ids.extend(proposals.iter().copied());
                         ids.sort_unstable();
@@ -637,4 +696,33 @@ fn write_pq(
     out.flush()?;
     out.get_ref().sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_edges_preserve_source_order_and_gaps() {
+        for base in [8, 1000] {
+            let mut rows = vec![AdjacencyList::new(); 3];
+            for (row, targets) in rows.iter_mut().zip([[7, 0], [1, 7], [7, 1]]) {
+                for target in targets {
+                    row.push(target);
+                }
+            }
+            let reverse = ReverseEdges::build(base, &rows).unwrap();
+            assert_eq!(matches!(reverse, ReverseEdges::Dense { .. }), base == 8);
+            for id in 0..base {
+                let expected: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.contains(id))
+                    .map(|(i, _)| base + i as u32)
+                    .collect();
+                assert_eq!(reverse.get(id as usize).unwrap_or_default(), expected);
+            }
+        }
+        assert!(ReverseEdges::build(8, &[AdjacencyList::new()]).is_err());
+    }
 }
