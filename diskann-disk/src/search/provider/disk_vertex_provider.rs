@@ -3,8 +3,6 @@
  * Licensed under the MIT license.
  */
 
-use std::ptr;
-
 use crate::data_model::GraphDataType;
 use byteorder::{ByteOrder, LittleEndian};
 use diskann::{ANNError, ANNResult};
@@ -40,7 +38,7 @@ where
 
     // Flat buffer holding the fp vectors for up to `max_batch_size` loaded nodes,
     // laid out as `max_batch_size * dim` elements.
-    vector_buf: Vec<Data::VectorDataType>,
+    vector_buf: Option<Vec<Data::VectorDataType>>,
 
     // The cached adjacency list.
     cached_adjacency_list: Vec<Vec<Data::VectorIdType>>,
@@ -74,8 +72,9 @@ where
         vertex_id: &Data::VectorIdType,
     ) -> ANNResult<&[<Data as GraphDataType>::VectorDataType]> {
         match self.loaded_nodes.get(vertex_id) {
-            Some(local_offset) => Ok(&self.vector_buf
-                [local_offset.idx * self.dim..(local_offset.idx * self.dim) + self.dim]),
+            Some(local_offset) => Ok(&self.vector_buf.as_ref().ok_or_else(|| {
+                ANNError::log_index_error("adjacency-only provider has no vectors")
+            })?[local_offset.idx * self.dim..(local_offset.idx * self.dim) + self.dim]),
             None => Err(ANNError::log_get_vertex_data_error(
                 vertex_id.to_string(),
                 "Vector".to_string(),
@@ -121,20 +120,11 @@ where
         vertex_id: &Data::VectorIdType,
         idx: usize,
     ) -> Result<(), ANNError> {
-        let fp_vector_buf =
-            &self.sector_graph.node_disk_buf(idx, *vertex_id)[..self.fp_vector_len as usize];
-
-        // memcpy from fp_vector_buf to the vector buffer.
-        // The safe condition is met here since the dimension of the vector in fp_vector_buffer is
-        // the same with vector_buf. fp_vector_buf and vector_buf.as_mut_ptr() are guaranteed to be
-        // non-overlapping.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                fp_vector_buf.as_ptr(),
-                self.vector_buf[idx * self.dim..(idx * self.dim) + self.dim].as_mut_ptr()
-                    as *mut u8,
-                fp_vector_buf.len(),
-            );
+        if let Some(vectors) = &mut self.vector_buf {
+            let source =
+                &self.sector_graph.node_disk_buf(idx, *vertex_id)[..self.fp_vector_len as usize];
+            bytemuck::cast_slice_mut(&mut vectors[idx * self.dim..(idx + 1) * self.dim])
+                .copy_from_slice(source);
         }
         let neighbor_and_data_buf =
             &self.sector_graph.node_disk_buf(idx, *vertex_id)[self.fp_vector_len as usize..];
@@ -215,7 +205,7 @@ where
             fp_vector_len: (dim * std::mem::size_of::<Data::VectorDataType>()) as u64,
             sector_graph: DiskSectorGraph::new(sector_reader, header, max_batch_size)?,
 
-            vector_buf: vec![Data::VectorDataType::default(); max_batch_size * dim],
+            vector_buf: Some(vec![Data::VectorDataType::default(); max_batch_size * dim]),
             cached_adjacency_list: Vec::with_capacity(max_batch_size),
             cached_associated_data: Vec::with_capacity(max_batch_size),
             loaded_nodes: HashMap::with_capacity(max_batch_size),
@@ -226,6 +216,13 @@ where
         })
     }
 
+    pub(super) fn omit_vectors(&mut self) {
+        self.vector_buf = None;
+    }
+    pub(super) fn stores_vectors(&self) -> bool {
+        self.vector_buf.is_some()
+    }
+
     fn reconfigure(&mut self, max_batch_size: usize) -> ANNResult<()> {
         if max_batch_size > self.max_batch_size {
             self.clear_before_next_read();
@@ -233,7 +230,9 @@ where
             self.cached_adjacency_list.reserve(max_batch_size);
             self.cached_associated_data.reserve(max_batch_size);
             self.loaded_nodes.reserve(max_batch_size);
-            self.vector_buf = vec![Data::VectorDataType::default(); max_batch_size * self.dim];
+            if let Some(vectors) = &mut self.vector_buf {
+                vectors.resize(max_batch_size * self.dim, Default::default());
+            }
             self.max_batch_size = max_batch_size;
         }
         Ok(())

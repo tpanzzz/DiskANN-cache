@@ -101,8 +101,8 @@ fn replay_patch_windows() {
     let merged = std::env::var("PATCH_MERGED").unwrap();
     let mut src = File::open(get_disk_index_file(&base)).unwrap();
     let mut dst = File::open(get_disk_index_file(&merged)).unwrap();
-    let layout = Layout::read(&mut src).unwrap();
-    let result = Layout::read(&mut dst).unwrap();
+    let layout = Layout::read::<f32>(&mut src).unwrap();
+    let result = Layout::read::<f32>(&mut dst).unwrap();
     assert_eq!(
         (
             layout.count,

@@ -415,6 +415,11 @@ where
         vertex_id: &Data::VectorIdType,
     ) -> ANNResult<&[<Data as GraphDataType>::VectorDataType]> {
         if let Some(node) = self.cached_nodes_for_current_read.get(vertex_id) {
+            if !self.vector_provider.stores_vectors() {
+                return Err(ANNError::log_index_error(
+                    "adjacency-only cache has no vectors",
+                ));
+            }
             return Ok(&node.vector);
         }
         match self.cache.get_static_vector(vertex_id) {
@@ -475,11 +480,18 @@ where
         idx = self.nodes_to_fetch_local_idx_to_filtered_idx[&idx];
         self.vector_provider.process_loaded_node(vertex_id, idx)?;
 
+        if matches!(self.cache, SharedNodeCache::Static(_)) {
+            return Ok(());
+        }
         // Preserve disk neighbor order so a cache hit expands the same beam.
         let mut adjacency_list = AdjacencyList::new();
         adjacency_list.overwrite_trusted(self.vector_provider.get_adjacency_list(vertex_id)?);
         let node = CachedNode {
-            vector: self.vector_provider.get_vector(vertex_id)?.to_vec(),
+            vector: if self.vector_provider.stores_vectors() {
+                self.vector_provider.get_vector(vertex_id)?.to_vec()
+            } else {
+                Vec::new()
+            },
             adjacency_list,
             associated_data: *self.vector_provider.get_associated_data(vertex_id)?,
         };
@@ -525,6 +537,10 @@ where
             vertices_loaded_count: 0,
             query_route: None,
         })
+    }
+
+    pub(crate) fn omit_vectors(&mut self) {
+        self.vector_provider.omit_vectors();
     }
 
     // Filter cached nodes from the list of vertex ids leaving uncached nodes.

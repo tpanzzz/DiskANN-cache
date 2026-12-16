@@ -19,7 +19,10 @@ use diskann::{
     graph::{
         self,
         glue::{self, DefaultPostProcessor, SearchPostProcess, SearchStrategy},
-        search::{record::VisitedSearchRecord, Knn, RecordedKnn},
+        search::{
+            record::{SearchRecord, VisitedSearchRecord},
+            Knn, RecordedKnn,
+        },
         search_output_buffer, DiskANNIndex,
     },
     neighbor::{Neighbor, NeighborPriorityQueue},
@@ -243,6 +246,7 @@ where
 {
     // This needs to be Arc instead of Rc because DiskSearchStrategy has "Send" trait bound, though this is not expected to be shared across threads.
     io_tracker: IOTracker,
+    rerank: bool,
     vector_filter: &'a (dyn Fn(&u32) -> bool + Send + Sync), // Fn param is u32 as we validate "VectorIdType = u32" everywhere in this provider in trait bounds.
 
     /// The vertex provider factory is used to create the vertex provider for each search instance.
@@ -397,6 +401,7 @@ where
             query,
             self.vertex_provider_factory,
             self.scratch_pool,
+            self.rerank,
         )
     }
 }
@@ -488,6 +493,7 @@ where
     provider: &'a DiskProvider<Data>,
     io_tracker: &'a IOTracker,
     scratch: PoolOption<DiskSearchScratch<Data, VP>>,
+    rerank: bool,
     query: &'a [Data::VectorDataType],
 }
 
@@ -623,6 +629,7 @@ where
         query: &'a [Data::VectorDataType],
         vertex_provider_factory: &'a VPF,
         scratch_pool: &'a Arc<ObjectPool<DiskSearchScratch<Data, VP>>>,
+        rerank: bool,
     ) -> ANNResult<Self>
     where
         VPF: VertexProviderFactory<Data, VertexProviderType = VP>,
@@ -673,6 +680,7 @@ where
             provider,
             io_tracker,
             scratch,
+            rerank,
             query,
         })
     }
@@ -697,6 +705,9 @@ where
         self.io_tracker.add_vertices_loaded_count(
             vertices_loaded_after.saturating_sub(vertices_loaded_before) as usize,
         );
+        if !self.rerank {
+            return Ok(());
+        }
         for id in ids {
             let distance = self
                 .provider
@@ -885,6 +896,7 @@ where
     ) -> DiskSearchStrategy<'a, Data, ProviderFactory> {
         DiskSearchStrategy {
             io_tracker: IOTracker::default(),
+            rerank: true,
             vector_filter,
             vertex_provider_factory: &self.vertex_provider_factory,
             scratch_pool: &self.scratch_pool,
@@ -1028,8 +1040,24 @@ where
         search_list: usize,
         beam_width: usize,
     ) -> ANNResult<(VisitedSearchRecord<u32>, u64, u64)> {
-        let strategy = self.search_strategy(&|_| true);
-        let mut record = VisitedSearchRecord::new(search_list);
+        self.record_expansions(
+            query,
+            search_list,
+            beam_width,
+            VisitedSearchRecord::new(search_list),
+        )
+    }
+
+    pub(crate) fn record_expansions<R: SearchRecord<u32>>(
+        &self,
+        query: &[Data::VectorDataType],
+        search_list: usize,
+        beam_width: usize,
+        mut record: R,
+    ) -> ANNResult<(R, u64, u64)> {
+        let mut strategy = self.search_strategy(&|_| true);
+        // CopyIds never consumes the exact distances or associated data.
+        strategy.rerank = false;
         let search = RecordedKnn::new(Knn::new(1, search_list, Some(beam_width))?, &mut record);
         self.runtime.block_on(self.index.search_with(
             search,

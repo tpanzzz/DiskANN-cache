@@ -3,7 +3,7 @@
  * Licensed under the MIT license.
  */
 
-//! Offline batch insertion into an unfiltered, full-vector f32 L2 disk graph.
+//! Offline batch insertion into an unfiltered, full-vector L2 disk graph.
 
 #[cfg(feature = "hyperclock")]
 mod hyperclock;
@@ -21,8 +21,11 @@ use std::{
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use diskann::{
+    error::IntoANNResult,
+    graph::search::record::SearchRecord,
     graph::{config, prune_candidates, workingset::View, AdjacencyList},
     neighbor::Neighbor,
+    utils::VectorRepr,
     ANNError, ANNResult,
 };
 use diskann_providers::storage::{
@@ -38,13 +41,15 @@ use diskann_vector::{
 use rayon::prelude::*;
 
 use crate::{
-    data_model::{AdHoc, CachePolicyKind, CachingStrategy, GraphHeader},
+    data_model::{AdHoc, CachePolicyKind, CachingStrategy, GraphHeader, ShardedDynamicNodeCache},
     search::{
         pq::PQData,
+        provider::cached_disk_vertex_provider::SharedNodeCache,
         provider::{
             disk_provider::DiskIndexSearcher,
             disk_vertex_provider_factory::DiskVertexProviderFactory,
         },
+        traits::VertexProviderFactory,
     },
     storage::disk_index_reader::DiskIndexReader,
     utils::AlignedFileReaderFactory,
@@ -97,7 +102,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn read(input: &mut File) -> ANNResult<Self> {
+    fn read<T>(input: &mut File) -> ANNResult<Self> {
         let mut bytes = vec![0; 8 + GraphHeader::get_size()];
         input.read_exact(&mut bytes)?;
         let header = GraphHeader::try_from(&bytes[8..])?;
@@ -105,12 +110,13 @@ impl Layout {
         let block = usize::try_from(header.block_size())?;
         let node = usize::try_from(meta.node_len)?;
         let per_block = usize::try_from(meta.num_nodes_per_block)?;
-        let degree = header.max_degree::<f32>()?;
+
         let count = u32::try_from(meta.num_pts)?;
         let vector_bytes = meta
             .dims
-            .checked_mul(4)
+            .checked_mul(size_of::<T>())
             .ok_or_else(|| invalid("dimension overflow"))?;
+        let degree = header.max_degree::<T>()?;
         if header.layout_version() != &GraphHeader::CURRENT_LAYOUT_VERSION
             || block < 512
             || !block.is_power_of_two()
@@ -125,7 +131,7 @@ impl Layout {
             || input.metadata()?.len() != Self::file_size(block, per_block, count)
         {
             return Err(invalid(
-                "batch insertion requires a native packed f32 graph with no associated data",
+                "batch insertion requires a native packed graph with no associated data",
             ));
         }
         Ok(Self {
@@ -263,11 +269,11 @@ impl PqPruner<'_> {
     }
 }
 
-fn encode_for_pruning(
+fn encode_for_pruning<T: VectorRepr>(
     pq: &PQData,
     pivots: &str,
     codes: &str,
-    vectors: MatrixView<'_, f32>,
+    vectors: MatrixView<'_, T>,
     pool: RayonThreadPoolRef<'_>,
 ) -> ANNResult<(Vec<u8>, PqDistance)> {
     let chunks = pq.get_num_chunks();
@@ -292,8 +298,14 @@ fn encode_for_pruning(
         .par_chunks_mut(chunks)
         .enumerate()
         .try_for_each_in_pool(pool, |(row, code)| {
+            let vector = T::as_f32(vectors.row(row)).into_ann_result()?;
+            if vector.len() != dim || vector.iter().any(|x| !x.is_finite()) {
+                return Err(invalid(
+                    "insertion vectors must be finite and have one element per dimension",
+                ));
+            }
             pq.pq_table()
-                .compress_into(vectors.row(row), code)
+                .compress_into(&*vector, code)
                 .map_err(ANNError::log_index_error)
         })?;
     let mut tables = vec![0.0; chunks * centers * centers];
@@ -314,9 +326,47 @@ fn encode_for_pruning(
     Ok((appended, PqDistance { centers, tables }))
 }
 
-/// Insert all rows, dispatching searches in the supplied permutation of row IDs.
-/// The source index must remain immutable. New IDs follow matrix row order.
-/// On success the new index prefix is `output/index`.
+/// Contents of each dynamic cache entry. Capacity always counts nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePayload {
+    Record,
+    Adjacency,
+}
+
+struct ExpandedIds(Vec<u32>);
+impl SearchRecord<u32> for ExpandedIds {
+    fn record(&mut self, neighbor: Neighbor<u32>, _: u32, _: u32) {
+        self.0.push(neighbor.id);
+    }
+}
+
+// Confine providers without vectors to expansion-only searches in this batch.
+struct BatchFactory<T: VectorRepr> {
+    inner: DiskVertexProviderFactory<AdHoc<T>, AlignedFileReaderFactory>,
+    omit_vectors: bool,
+}
+impl<T: VectorRepr> VertexProviderFactory<AdHoc<T>> for BatchFactory<T> {
+    type VertexProviderType =
+        <DiskVertexProviderFactory<AdHoc<T>, AlignedFileReaderFactory> as VertexProviderFactory<
+            AdHoc<T>,
+        >>::VertexProviderType;
+    fn get_header(&self) -> ANNResult<GraphHeader> {
+        self.inner.get_header()
+    }
+    fn create_vertex_provider(
+        &self,
+        size: usize,
+        header: &GraphHeader,
+    ) -> ANNResult<Self::VertexProviderType> {
+        let mut provider = self.inner.create_vertex_provider(size, header)?;
+        if self.omit_vectors {
+            provider.omit_vectors();
+        }
+        Ok(provider)
+    }
+}
+
+/// Backwards-compatible entry point for full-record f32 insertion.
 pub fn batch_insert_f32_l2(
     base_prefix: &str,
     output: &Path,
@@ -324,8 +374,39 @@ pub fn batch_insert_f32_l2(
     order: &[usize],
     config: &BatchInsertConfig,
 ) -> ANNResult<BatchInsertStats> {
+    batch_insert_l2(
+        base_prefix,
+        output,
+        vectors,
+        order,
+        config,
+        CachePayload::Record,
+        None,
+    )
+}
+
+/// Insert all rows, dispatching searches in the supplied permutation of row IDs.
+/// The source index must remain immutable. New IDs follow matrix row order.
+/// On success the new index prefix is `output/index`.
+/// T must match the native scalar used to build the base graph. Its header
+/// stores neither signedness nor element width. Pass the known maximum degree
+/// to check the inferred record layout before searching.
+pub fn batch_insert_l2<T: VectorRepr>(
+    base_prefix: &str,
+    output: &Path,
+    vectors: MatrixView<'_, T>,
+    order: &[usize],
+    config: &BatchInsertConfig,
+    payload: CachePayload,
+    expected_degree: Option<usize>,
+) -> ANNResult<BatchInsertStats> {
     let graph_path = get_disk_index_file(base_prefix);
-    let layout = Layout::read(&mut File::open(&graph_path)?)?;
+    let layout = Layout::read::<T>(&mut File::open(&graph_path)?)?;
+    if expected_degree.is_some_and(|degree| degree != layout.degree) {
+        return Err(invalid(
+            "graph degree does not match the selected vector type and expected degree",
+        ));
+    }
     let count = layout
         .count
         .checked_add(u32::try_from(vectors.nrows())?)
@@ -348,43 +429,40 @@ pub fn batch_insert_f32_l2(
                 "dispatch order must be a permutation of batch rows",
             ));
         }
-        if vectors.row(row).iter().any(|x| !x.is_finite()) {
-            return Err(invalid("insertion vectors must be finite"));
-        }
     }
 
-    let strategy = match config.cache {
+    let mut inner = DiskVertexProviderFactory::<AdHoc<T>, _>::new(
+        AlignedFileReaderFactory::new(graph_path.clone()),
+        CachingStrategy::None,
+    )?;
+    let adjacency = payload == CachePayload::Adjacency;
+    inner.cache = match config.cache {
         BatchCache::None
         | BatchCache::ShardedLru { capacity: 0, .. }
-        | BatchCache::HyperClock { .. } => CachingStrategy::None,
-        BatchCache::ShardedLru { capacity, shards } => CachingStrategy::ShardedDynamicNodeCache {
-            policy: CachePolicyKind::Lru,
-            capacity,
-            cache_shards: shards,
-            admission: Default::default(),
-        },
-    };
-    let factory = DiskVertexProviderFactory::<AdHoc<f32>, _>::new(
-        AlignedFileReaderFactory::new(get_disk_index_file(base_prefix)),
-        strategy,
-    )?;
-    #[cfg(feature = "hyperclock")]
-    let mut factory = factory;
-    if let BatchCache::HyperClock { capacity } = config.cache {
-        if capacity > 0 {
-            #[cfg(feature = "hyperclock")]
-            {
-                use crate::search::provider::cached_disk_vertex_provider::SharedNodeCache;
-                factory.cache = Some(SharedNodeCache::Custom(std::sync::Arc::new(
-                    hyperclock::HyperClock::new(capacity.min(layout.count as usize))?,
-                )));
-            }
-            #[cfg(not(feature = "hyperclock"))]
+        | BatchCache::HyperClock { capacity: 0 } => None,
+        BatchCache::ShardedLru { capacity, shards } => Some(
+            SharedNodeCache::sharded_dynamic_cache(ShardedDynamicNodeCache::new(
+                if adjacency { 0 } else { vectors.ncols() },
+                capacity.min(layout.count as usize),
+                CachePolicyKind::Lru,
+                shards,
+            )?),
+        ),
+        #[cfg(feature = "hyperclock")]
+        BatchCache::HyperClock { capacity } => Some(SharedNodeCache::Custom(std::sync::Arc::new(
+            hyperclock::HyperClock::<T>::new(capacity.min(layout.count as usize))?,
+        ))),
+        #[cfg(not(feature = "hyperclock"))]
+        BatchCache::HyperClock { .. } => {
             return Err(invalid(
                 "rebuild with the hyperclock feature to use HyperClockCache",
-            ));
+            ))
         }
-    }
+    };
+    let factory = BatchFactory {
+        omit_vectors: adjacency || inner.cache.is_none(),
+        inner,
+    };
     let storage = FileStorageProvider;
     let pivot_path = get_pq_pivot_file(base_prefix);
     let code_path = get_compressed_pq_file(base_prefix);
@@ -445,12 +523,13 @@ pub fn batch_insert_f32_l2(
         .map(|_| {
             let mut local = Vec::new();
             while let Some(&row) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let (expanded, reads, requests) = searcher.search_expanded(
+                let (expanded, reads, requests) = searcher.record_expansions(
                     vectors.row(row),
                     config.search_list as usize,
                     config.beam_width,
+                    ExpandedIds(Vec::with_capacity(config.search_list as usize)),
                 )?;
-                local.push((row, expanded.visited, reads, requests));
+                local.push((row, expanded.0, reads, requests));
             }
             Ok(local)
         })
@@ -470,9 +549,7 @@ pub fn batch_insert_f32_l2(
     let outgoing = candidates
         .par_iter()
         .enumerate()
-        .map(|(row, expanded)| {
-            pruner.prune(layout.count + row as u32, expanded.iter().map(|n| n.id))
-        })
+        .map(|(row, expanded)| pruner.prune(layout.count + row as u32, expanded.iter().copied()))
         .collect_in_pool::<Vec<_>>(pool);
     let reverse = ReverseEdges::build(layout.count, &outgoing)?;
     let insert_prune_time = start.elapsed();
@@ -606,12 +683,12 @@ struct PatchStats {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn patch(
+fn patch<T: VectorRepr>(
     layout: &Layout,
     sequential: File,
     destination: &str,
     count: u32,
-    vectors: MatrixView<'_, f32>,
+    vectors: MatrixView<'_, T>,
     reverse: &ReverseEdges,
     outgoing: &[AdjacencyList<u32>],
     pruner: &PqPruner<'_>,
@@ -663,10 +740,8 @@ fn patch(
                         let record = &mut block[offset..offset + layout.node];
                         if id >= layout.count as usize {
                             let row = id - layout.count as usize;
-                            let mut bytes = &mut record[..layout.vector_bytes];
-                            for &value in vectors.row(row) {
-                                bytes.write_f32::<LittleEndian>(value)?;
-                            }
+                            record[..layout.vector_bytes]
+                                .copy_from_slice(bytemuck::cast_slice(vectors.row(row)));
                             layout.set_neighbors(record, &outgoing[row])?;
                             changed = true;
                         } else if let Some(proposals) = reverse.get(id) {
@@ -790,6 +865,41 @@ fn write_pq(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_records_only_ids_in_visit_order() {
+        let mut ids = ExpandedIds(Vec::new());
+        for id in [17, 8, 17] {
+            ids.record(Neighbor::new(id, f32::NAN), 1, 1);
+        }
+        assert_eq!(ids.0, [17, 8, 17]);
+    }
+
+    #[test]
+    fn packed_layout_uses_native_width() {
+        use crate::data_model::GraphMetadata;
+        use std::io::Seek;
+        fn check<T>(width: usize) {
+            let mut file = tempfile::tempfile().unwrap();
+            let node = 128 * width + 260;
+            let meta =
+                GraphMetadata::new(1, 128, 0, node as u64, 4096 / node as u64, 0, 0, 8192, 0);
+            let header = GraphHeader::new(meta, 4096, GraphHeader::CURRENT_LAYOUT_VERSION);
+            file.write_all(&[0; 8]).unwrap();
+            file.write_all(&header.to_bytes().unwrap()).unwrap();
+            file.set_len(8192).unwrap();
+            file.rewind().unwrap();
+            let layout = Layout::read::<T>(&mut file).unwrap();
+            assert_eq!(layout.degree, 64);
+            let mut record = vec![0xaa; node];
+            layout.set_neighbors(&mut record, &[0]).unwrap();
+            assert!(record[..128 * width].iter().all(|v| *v == 0xaa));
+            assert_eq!(layout.neighbors(&record).unwrap(), [0]);
+        }
+        check::<i8>(1);
+        check::<u8>(1);
+        check::<f32>(4);
+    }
 
     #[test]
     fn pipeline_preserves_order_and_zeroes_appended_bytes() {

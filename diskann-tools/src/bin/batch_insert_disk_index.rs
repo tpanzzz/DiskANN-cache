@@ -7,7 +7,7 @@ use std::{fs, fs::File, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
-use diskann_disk::batch_insert::{batch_insert_f32_l2, BatchCache, BatchInsertConfig};
+use diskann_disk::batch_insert::{batch_insert_l2, BatchCache, BatchInsertConfig, CachePayload};
 use diskann_utils::io::read_bin;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -17,9 +17,32 @@ enum Policy {
     HyperClock,
 }
 
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum Scalar {
+    #[value(alias = "float")]
+    F32,
+    Uint8,
+    Int8,
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum Payload {
+    Record,
+    Adjacency,
+}
+
 #[derive(Parser)]
-#[command(about = "Batch insert f32 vectors into a native L2 DiskANN index")]
+#[command(about = "Batch insert native vectors into a native L2 DiskANN index")]
 struct Args {
+    /// Must match both base graph and insertion file. The graph header has no type tag.
+    #[arg(long, alias = "data_type", value_enum, default_value = "f32")]
+    data_type: Scalar,
+    /// Check the inferred maximum degree against the build parameter R.
+    #[arg(long)]
+    expected_degree: Option<usize>,
+    /// Payload per cached node, independent of the replacement policy.
+    #[arg(long, value_enum, default_value = "record")]
+    cache_payload: Payload,
     #[arg(long)]
     base_prefix: String,
     #[arg(long)]
@@ -49,7 +72,20 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let vectors = read_bin::<f32>(&mut File::open(args.insert_vectors)?)?;
+    match args.data_type {
+        Scalar::F32 => run::<f32>(args),
+        Scalar::Int8 => run::<i8>(args),
+        Scalar::Uint8 => run::<u8>(args),
+    }
+}
+
+fn run<T: diskann::utils::VectorRepr>(args: Args) -> Result<()> {
+    let mut file = File::open(args.insert_vectors)?;
+    let vectors = read_bin::<T>(&mut file)?;
+    anyhow::ensure!(
+        file.metadata()?.len() == 8 + std::mem::size_of_val(vectors.as_slice()) as u64,
+        "unexpected insertion file length, check --data-type"
+    );
     let order = match args.order {
         Some(path) => fs::read_to_string(path)?
             .split_whitespace()
@@ -74,16 +110,23 @@ fn main() -> Result<()> {
         alpha: args.alpha,
         cache,
     };
-    let stats = batch_insert_f32_l2(
+    let stats = batch_insert_l2(
         &args.base_prefix,
         &args.output,
         vectors.as_view(),
         &order,
         &config,
+        match args.cache_payload {
+            Payload::Record => CachePayload::Record,
+            Payload::Adjacency => CachePayload::Adjacency,
+        },
+        args.expected_degree,
     )?;
     println!(
         "{}",
         serde_json::json!({
+            "data_type": args.data_type.to_possible_value().unwrap().get_name(),
+            "cache_payload":args.cache_payload.to_possible_value().unwrap().get_name(),
             "pq_encode_seconds": stats.pq_encode_time.as_secs_f64(),
             "insert_prune_seconds": stats.insert_prune_time.as_secs_f64(),
             "patch_prune_seconds": stats.patch_prune_time.as_secs_f64(),
