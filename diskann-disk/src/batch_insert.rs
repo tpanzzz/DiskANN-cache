@@ -15,7 +15,10 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -77,8 +80,12 @@ pub struct BatchInsertConfig {
 #[derive(Debug)]
 pub struct BatchInsertStats {
     pub pq_encode_time: Duration,
+    /// Wall time of the worker loop including inline outgoing-edge pruning.
     pub search_time: Duration,
+    /// Remaining insertion phase after the workers join (reverse-edge construction).
     pub insert_prune_time: Duration,
+    /// Sum of high-water capacities of worker expansion buffers, in u32 IDs.
+    pub candidate_capacity: usize,
     /// Window merge time overlaps sequential reads and writes.
     pub patch_prune_time: Duration,
     pub patch_read_time: Duration,
@@ -340,6 +347,60 @@ impl SearchRecord<u32> for ExpandedIds {
     }
 }
 
+struct Insertion {
+    outgoing: Vec<AdjacencyList<u32>>,
+    read_requests: u64,
+    record_requests: u64,
+    candidate_capacity: usize,
+}
+
+/// Dispatch in permutation order but publish only pruned edges in original ID order.
+/// The base graph is immutable until all workers have joined.
+fn search_and_prune(
+    order: &[usize],
+    workers: usize,
+    search_list: usize,
+    pool: RayonThreadPoolRef<'_>,
+    search: impl Fn(usize, ExpandedIds) -> ANNResult<(ExpandedIds, u64, u64)> + Sync,
+    prune: impl Fn(usize, &[u32]) -> AdjacencyList<u32> + Sync,
+) -> ANNResult<Insertion> {
+    let next = AtomicUsize::new(0);
+    let slots: Vec<_> = (0..order.len()).map(|_| OnceLock::new()).collect();
+    let counts = (0..workers.min(order.len()))
+        .into_par_iter()
+        .map(|_| {
+            let mut scratch = ExpandedIds(Vec::with_capacity(search_list));
+            let mut reads = 0;
+            let mut requests = 0;
+            while let Some(&row) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let (mut expanded, io, loaded) = search(row, scratch)?;
+                let edges = prune(row, &expanded.0);
+                slots[row]
+                    .set(edges)
+                    .map_err(|_| invalid("duplicate dispatch row"))?;
+                reads += io;
+                requests += loaded;
+                expanded.0.clear();
+                scratch = expanded;
+            }
+            Ok((reads, requests, scratch.0.capacity()))
+        })
+        .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
+    let outgoing = slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("validated dispatch covers all rows")
+        })
+        .collect();
+    Ok(Insertion {
+        outgoing,
+        read_requests: counts.iter().map(|c| c.0).sum(),
+        record_requests: counts.iter().map(|c| c.1).sum(),
+        candidate_capacity: counts.iter().map(|c| c.2).sum(),
+    })
+}
+
 // Confine providers without vectors to expansion-only searches in this batch.
 struct BatchFactory<T: VectorRepr> {
     inner: DiskVertexProviderFactory<AdHoc<T>, AlignedFileReaderFactory>,
@@ -517,43 +578,32 @@ pub fn batch_insert_l2<T: VectorRepr>(
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
     let start = Instant::now();
-    let next = AtomicUsize::new(0);
-    let results = (0..config.threads)
-        .into_par_iter()
-        .map(|_| {
-            let mut local = Vec::new();
-            while let Some(&row) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let (expanded, reads, requests) = searcher.record_expansions(
-                    vectors.row(row),
-                    config.search_list as usize,
-                    config.beam_width,
-                    ExpandedIds(Vec::with_capacity(config.search_list as usize)),
-                )?;
-                local.push((row, expanded.0, reads, requests));
-            }
-            Ok(local)
-        })
-        .collect_in_pool::<ANNResult<Vec<_>>>(pool)?;
+    let Insertion {
+        outgoing,
+        read_requests,
+        record_requests,
+        candidate_capacity,
+    } = search_and_prune(
+        order,
+        config.threads,
+        config.search_list as usize,
+        pool,
+        |row, scratch| {
+            searcher.record_expansions(
+                vectors.row(row),
+                config.search_list as usize,
+                config.beam_width,
+                scratch,
+            )
+        },
+        |row, ids| pruner.prune(layout.count + row as u32, ids.iter().copied()),
+    )?;
     let search_time = start.elapsed();
     drop(searcher);
 
     let start = Instant::now();
-    let mut candidates = vec![Vec::new(); vectors.nrows()];
-    let mut read_requests = 0;
-    let mut record_requests = 0;
-    for (row, expanded, reads, requests) in results.into_iter().flatten() {
-        candidates[row] = expanded;
-        read_requests += reads;
-        record_requests += requests;
-    }
-    let outgoing = candidates
-        .par_iter()
-        .enumerate()
-        .map(|(row, expanded)| pruner.prune(layout.count + row as u32, expanded.iter().copied()))
-        .collect_in_pool::<Vec<_>>(pool);
     let reverse = ReverseEdges::build(layout.count, &outgoing)?;
     let insert_prune_time = start.elapsed();
-    drop(candidates);
 
     let start = Instant::now();
     let prefix = staging.path().join("index");
@@ -589,6 +639,7 @@ pub fn batch_insert_l2<T: VectorRepr>(
         pq_encode_time,
         search_time,
         insert_prune_time,
+        candidate_capacity,
         patch_prune_time: patch.merge_time,
         patch_read_time: patch.read_time,
         graph_sync_time: patch.sync_time,
@@ -865,6 +916,45 @@ fn write_pq(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_before_next_search_and_restore_original_ids() {
+        for workers in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            let order = [3, 0, 2, 1];
+            let pruned = AtomicUsize::new(0);
+            let result = search_and_prune(
+                &order,
+                workers,
+                8,
+                RayonThreadPoolRef::new(&pool),
+                |row, mut scratch| {
+                    if workers == 1 {
+                        assert_eq!(order[pruned.load(Ordering::Relaxed)], row);
+                    }
+                    assert!(scratch.0.is_empty());
+                    scratch.0.extend([row as u32, 99]);
+                    Ok((scratch, 1, 2))
+                },
+                |row, ids| {
+                    assert_eq!(ids, &[row as u32, 99]);
+                    pruned.fetch_add(1, Ordering::Relaxed);
+                    let mut edges = AdjacencyList::new();
+                    edges.overwrite_trusted(&ids[..1]);
+                    edges
+                },
+            )
+            .unwrap();
+            assert_eq!(result.candidate_capacity, 8 * workers.min(order.len()));
+            assert_eq!((result.read_requests, result.record_requests), (4, 8));
+            for (row, edges) in result.outgoing.iter().enumerate() {
+                assert_eq!(&edges[..], &[row as u32]);
+            }
+        }
+    }
 
     #[test]
     fn expansion_records_only_ids_in_visit_order() {
